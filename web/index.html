@@ -1,0 +1,151 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>Proyecto-RV — Control ESP32-CAM</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="app-shell" id="appShell">
+    <!-- Barra superior -->
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-dot" id="statusDot" aria-hidden="true"></span>
+        <div>
+          <h1>Proyecto-RV</h1>
+          <p class="subtitle" id="statusText">Listo para conectar (ESP32-CAM 192.168.4.1)</p>
+        </div>
+      </div>
+
+      <div class="connection-controls">
+        <label class="ip-field" title="IP del ESP32-CAM en la red Wi-Fi Proyecto-RV">
+          <span>IP</span>
+          <input id="ipInput" type="text" value="192.168.4.1" spellcheck="false" autocomplete="off" />
+        </label>
+        <button id="connectBtn" class="btn btn-primary" type="button">Conectar</button>
+        <button id="rotateBtn" class="btn btn-secondary" type="button" title="Rotar imagen de la cámara (0° / 90° / 180° / 270°)">Rotar: 90°</button>
+        <button id="mobileModeBtn" class="btn btn-mobile" type="button" aria-pressed="false" title="Deriva el video al celular y libera la cámara en la PC">Modo Móvil</button>
+        <button id="remoteCalibrateBtn" class="btn btn-secondary" type="button" title="Fija la postura actual del celular como 0° (centro 90°/90°) — atajo: tecla C">Fijar 0° VR</button>
+        <button id="demoBtn" class="btn btn-secondary" type="button" aria-pressed="false">Modo Demo</button>
+        <button id="vrBtn" class="btn btn-accent" type="button" aria-pressed="false">Modo VR</button>
+      </div>
+    </header>
+
+    <!-- Visor principal -->
+    <main class="main-grid">
+      <section class="viewer-card" id="viewerCard">
+        <div class="viewer-stage" id="viewerStage" title="Arrastrá sobre el video para mover Pan/Tilt">
+          <!-- Stream MJPEG oculto visualmente (sin display:none para que Chrome decodifique cada frame) -->
+          <img id="mjpegSource" class="stream-source" alt="Stream ESP32-CAM" />
+          <canvas id="viewerCanvas"></canvas>
+
+          <div class="hud-overlay">
+            <span class="hud-chip" id="hudMode">SIN SEÑAL</span>
+            <span class="hud-chip" id="hudAngles">Pan 90° · Tilt 90°</span>
+            <span class="hud-chip" id="hudLight">Luz 0</span>
+          </div>
+
+          <div class="vr-floating-bar" id="vrFloatingBar" hidden>
+            <button id="vrCalibrateBtn" class="btn btn-secondary btn-sm" type="button">Fijar 0°</button>
+            <button id="vrCalibrate5sBtn" class="btn btn-secondary btn-sm" type="button" title="Cuenta regresiva de 5 segundos para colocarte las gafas y fijar el 0°">0° en 5s</button>
+            <button id="vrGyroBtn" class="btn btn-primary btn-sm" type="button">Activar Giroscopio</button>
+            <button id="vrFullscreenBtn" class="btn btn-secondary btn-sm" type="button">Pantalla completa</button>
+            <button id="vrExitBtn" class="btn btn-danger btn-sm" type="button">Salir VR</button>
+          </div>
+        </div>
+        <p class="hint-bar">
+          Atajos: <kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> o flechas para mover · <kbd>R</kbd> centrar · <kbd>C</kbd> fijar 0° VR · <kbd>V</kbd> modo VR · <kbd>F</kbd> pantalla completa · o arrastrá sobre la imagen.
+        </p>
+      </section>
+
+      <!-- Panel de control lateral -->
+      <aside class="controls-card">
+        <section class="control-group">
+          <h2>Control Manual (Servos)</h2>
+
+          <div class="slider-row">
+            <div class="slider-header">
+              <label for="panSlider">Pan (Horizontal)</label>
+              <strong id="panValue">90°</strong>
+            </div>
+            <input id="panSlider" type="range" min="0" max="180" value="90" />
+          </div>
+
+          <div class="slider-row">
+            <div class="slider-header">
+              <label for="tiltSlider">Tilt (Vertical)</label>
+              <strong id="tiltValue">90°</strong>
+            </div>
+            <input id="tiltSlider" type="range" min="0" max="180" value="90" />
+          </div>
+
+          <div class="dpad" role="group" aria-label="Cruceta direccional">
+            <div></div>
+            <button class="btn btn-pad" data-go="up" type="button" title="Subir (+10°)">▲</button>
+            <div></div>
+            <button class="btn btn-pad" data-go="left" type="button" title="Izquierda (+10°)">◀</button>
+            <button class="btn btn-pad btn-center" id="centerBtn" type="button" title="Centrar 90°/90°">90°</button>
+            <button class="btn btn-pad" data-go="right" type="button" title="Derecha (-10°)">▶</button>
+            <div></div>
+            <button class="btn btn-pad" data-go="down" type="button" title="Bajar (-10°)">▼</button>
+            <div></div>
+          </div>
+        </section>
+
+        <section class="control-group">
+          <h2>Iluminación (Flash LED)</h2>
+          <div class="slider-row">
+            <div class="slider-header">
+              <label for="lightSlider">Intensidad</label>
+              <strong id="lightValue">0</strong>
+            </div>
+            <input id="lightSlider" type="range" min="0" max="255" value="0" />
+          </div>
+        </section>
+
+        <section class="control-group">
+          <h2>Modo VR y Giroscopio (Móvil)</h2>
+          <div class="vr-panel-actions">
+            <button id="gyroToggleBtn" class="btn btn-secondary" type="button">Giroscopio: Desactivado</button>
+            <button id="calibrateBtn" class="btn btn-secondary" type="button">Calibrar Pose</button>
+            <button id="fullscreenBtn" class="btn btn-secondary" type="button">Pantalla Completa</button>
+          </div>
+          <div class="slider-row compact">
+            <div class="slider-header">
+              <label for="separationSlider">Separación lentes VR</label>
+              <strong id="separationValue">8 px</strong>
+            </div>
+            <input id="separationSlider" type="range" min="0" max="40" value="8" />
+          </div>
+          <p class="gyro-note" id="gyroStatus">
+            En Chrome móvil, el giroscopio requiere HTTPS o habilitar <code>#unsafely-treat-insecure-origin-as-secure</code> para esta URL.
+          </p>
+        </section>
+
+        <section class="control-group serial-group">
+          <div class="serial-header">
+            <h2>Monitor Serie (115200)</h2>
+            <span class="serial-badge" id="serialBadge">Cerrado</span>
+          </div>
+          <div class="serial-toolbar">
+            <select id="serialPortSelect" class="serial-select" aria-label="Puerto COM">
+              <option value="">Sin puertos COM</option>
+            </select>
+            <button id="serialRefreshBtn" class="btn btn-secondary btn-sm" type="button" title="Actualizar puertos COM">↻</button>
+            <button id="serialToggleBtn" class="btn btn-primary btn-sm" type="button">Abrir</button>
+          </div>
+          <div class="serial-subbar">
+            <button id="serialResetBtn" class="btn btn-secondary btn-sm" type="button" disabled title="Envía pulso RST al ESP32-CAM para ver los mensajes de inicio">Reiniciar ESP32</button>
+            <button id="serialClearBtn" class="btn btn-secondary btn-sm" type="button">Limpiar</button>
+          </div>
+          <pre class="serial-console" id="serialConsole">Enchufá el ESP32-CAM por USB, tocá ↻, elegí el COM y presioná "Abrir".</pre>
+          <p class="gyro-note">Recordá tocar <strong>Cerrar</strong> antes de subir código desde Arduino IDE.</p>
+        </section>
+      </aside>
+    </main>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>

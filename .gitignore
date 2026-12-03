@@ -1,0 +1,45 @@
+# Gradle & Kotlin caches
+**/.gradle/
+**/.kotlin/
+**/build/
+
+# Local machine configuration (Android SDK path, keys)
+**/local.properties
+
+# Android Studio / IntelliJ user-specific files
+**/.idea/workspace.xml
+**/.idea/caches/
+**/.idea/shelf/
+**/.idea/deploymentTargetSelector.xml
+**/*.iml
+**/captures/
+**/.externalNativeBuild/
+**/.cxx/
+
+# Compiled Android binaries
+*.apk
+*.aab
+*.ap_
+*.dex
+*.class
+
+# Python cache
+__pycache__/
+*.pyc
+
+# Local self-signed HTTPS certificates
+web/certs/
+*.key
+*.crt
+*.pem
+
+# OS & temporary files
+.DS_Store
+Thumbs.db
+*.tmp
+*.bak
+*~
+
+# Reference thesis PDF (local only)
+Tesina_v6_Villodas.docx.pdf
+
