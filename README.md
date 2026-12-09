@@ -9,15 +9,14 @@ Proyecto-RV/
 ├── firmware/
 │   └── Proyecto-RV/
 │       └── Proyecto-RV.ino   # Firmware ESP32-CAM (AP Wi-Fi + MJPEG :81 + HTTP :80)
-├── web/
-│   ├── index.html            # Interfaz Web en Chrome (Normal + Modo VR Split-Screen + IA)
-│   ├── styles.css
-│   ├── app.js
-│   ├── serve.py              # Servidor local HTTP/HTTPS + proxy + Monitor Serie USB
-│   ├── vision_detector.py    # Detección de mano levantada con MediaPipe Hands + Webcam PC
-│   ├── models/               # Modelo local hand_landmarker.task (ignorado en Git)
-│   └── capturas/             # Evidencia automática de detecciones JPG (ignorado en Git)
-└── tesina_1/                 # Plantilla Gradle Android opcional (en pausa)
+└── web/
+    ├── index.html            # Interfaz Web en Chrome (Normal + Modo VR Split-Screen + IA)
+    ├── styles.css
+    ├── app.js
+    ├── serve.py              # Servidor local HTTP/HTTPS + proxy + Monitor Serie USB
+    ├── vision_detector.py    # Detección de mano levantada con MediaPipe Hands + Webcam PC
+    ├── models/               # Modelo local hand_landmarker.task (ignorado en Git)
+    └── capturas/             # Evidencia automática de detecciones JPG (ignorado en Git)
 ```
 
 ## Cómo probarlo por primera vez
