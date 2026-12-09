@@ -26,14 +26,17 @@
         <button id="connectBtn" class="btn btn-primary" type="button">Conectar</button>
         <button id="rotateBtn" class="btn btn-secondary" type="button" title="Rotar imagen de la cámara (0° / 90° / 180° / 270°)">Rotar: 90°</button>
         <button id="mobileModeBtn" class="btn btn-mobile" type="button" aria-pressed="false" title="Deriva el video al celular y libera la cámara en la PC">Modo Móvil</button>
-        <button id="remoteCalibrateBtn" class="btn btn-secondary" type="button" title="Fija la postura actual del celular como 0° (centro 90°/90°) — atajo: tecla C">Fijar 0° VR</button>
+        <button id="remoteCalibrateBtn" class="btn btn-secondary" type="button" title="Fija la postura actual del celular como 0° (centro Pan 90° / Tilt 45°) — atajos: Enter o C">Fijar 0° VR</button>
         <button id="demoBtn" class="btn btn-secondary" type="button" aria-pressed="false">Modo Demo</button>
+        <button id="demoScenarioBtn" class="btn btn-secondary" type="button" hidden title="Cambiar escenario 3D en Modo Demo (teclas 1 y 2)">Escenario 1/2: Edificio</button>
+        <button id="reportBtn" class="btn btn-secondary" type="button" hidden title="Genera y descarga un reporte HTML offline con el resumen de la sesión y las capturas detectadas">Generar reporte</button>
+        <button id="twinToggleBtn" class="btn btn-secondary" type="button" aria-pressed="true" hidden title="Mostrar u ocultar el panel del Gemelo Digital 3D en la PC">Gemelo 3D: ON</button>
         <button id="vrBtn" class="btn btn-accent" type="button" aria-pressed="false">Modo VR</button>
       </div>
     </header>
 
     <!-- Visor principal -->
-    <main class="main-grid">
+    <main class="main-grid" id="mainGrid">
       <section class="viewer-card" id="viewerCard">
         <div class="viewer-stage" id="viewerStage" title="Arrastrá sobre el video para mover Pan/Tilt">
           <!-- Stream MJPEG oculto visualmente (sin display:none para que Chrome decodifique cada frame) -->
@@ -53,9 +56,29 @@
             <button id="vrFullscreenBtn" class="btn btn-secondary btn-sm" type="button">Pantalla completa</button>
             <button id="vrExitBtn" class="btn btn-danger btn-sm" type="button">Salir VR</button>
           </div>
+
+          <!-- Gemelo Digital 3D (solo PC, superpuesto en esquina inferior derecha del visor) -->
+          <section class="twin-card" id="twinCard" hidden>
+            <div class="twin-header">
+              <span class="serial-badge ok" id="twinPoseBadge">Pan 90° · Tilt 90°</span>
+              <div class="twin-actions">
+                <button id="twinResetViewBtn" class="btn btn-secondary btn-sm" type="button" title="Restaurar ángulo de vista 3D (o doble clic)">Vista 3D</button>
+                <button id="twinClearPinsBtn" class="btn btn-secondary btn-sm" type="button" disabled title="Limpiar marcadores 3D de manos detectadas">Limpiar (0)</button>
+              </div>
+            </div>
+            <div class="twin-stage" id="twinStage">
+              <canvas id="twinCanvas"></canvas>
+            </div>
+            <div class="twin-legend">
+              <span class="legend-item"><i class="legend-dot cone"></i>Cono</span>
+              <span class="legend-item"><i class="legend-dot flash"></i>Flash</span>
+              <span class="legend-item"><i class="legend-dot hand"></i>✋ Mano</span>
+              <span class="legend-hint">Arrastrá · Rueda zoom</span>
+            </div>
+          </section>
         </div>
         <p class="hint-bar">
-          Atajos: <kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> o flechas para mover · <kbd>R</kbd> centrar · <kbd>C</kbd> fijar 0° VR · <kbd>V</kbd> modo VR · <kbd>F</kbd> pantalla completa · o arrastrá sobre la imagen.
+          Atajos: <kbd>Enter</kbd> centrar (90°/45°) · <kbd>Espacio</kbd> flash · <kbd>1</kbd><kbd>2</kbd> escenario 3D (Demo) · <kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> o flechas · <kbd>C</kbd> 0° VR · <kbd>V</kbd> VR · <kbd>F</kbd> pantalla completa.
         </p>
       </section>
 
@@ -85,7 +108,7 @@
             <button class="btn btn-pad" data-go="up" type="button" title="Subir (+10°)">▲</button>
             <div></div>
             <button class="btn btn-pad" data-go="left" type="button" title="Izquierda (+10°)">◀</button>
-            <button class="btn btn-pad btn-center" id="centerBtn" type="button" title="Centrar 90°/90°">90°</button>
+            <button class="btn btn-pad btn-center" id="centerBtn" type="button" title="Centrar Pan 90° / Tilt 45° (Enter)">0°</button>
             <button class="btn btn-pad" data-go="right" type="button" title="Derecha (-10°)">▶</button>
             <div></div>
             <button class="btn btn-pad" data-go="down" type="button" title="Bajar (-10°)">▼</button>
@@ -94,7 +117,7 @@
         </section>
 
         <section class="control-group">
-          <h2>Iluminación (Flash LED)</h2>
+          <h2>Iluminación (Flash LED · Espacio)</h2>
           <div class="slider-row">
             <div class="slider-header">
               <label for="lightSlider">Intensidad</label>
@@ -148,30 +171,12 @@
             En Chrome móvil, el giroscopio requiere HTTPS o habilitar <code>#unsafely-treat-insecure-origin-as-secure</code> para esta URL.
           </p>
         </section>
-
-        <section class="control-group serial-group">
-          <div class="serial-header">
-            <h2>Monitor Serie (115200)</h2>
-            <span class="serial-badge" id="serialBadge">Cerrado</span>
-          </div>
-          <div class="serial-toolbar">
-            <select id="serialPortSelect" class="serial-select" aria-label="Puerto COM">
-              <option value="">Sin puertos COM</option>
-            </select>
-            <button id="serialRefreshBtn" class="btn btn-secondary btn-sm" type="button" title="Actualizar puertos COM">↻</button>
-            <button id="serialToggleBtn" class="btn btn-primary btn-sm" type="button">Abrir</button>
-          </div>
-          <div class="serial-subbar">
-            <button id="serialResetBtn" class="btn btn-secondary btn-sm" type="button" disabled title="Envía pulso RST al ESP32-CAM para ver los mensajes de inicio">Reiniciar ESP32</button>
-            <button id="serialClearBtn" class="btn btn-secondary btn-sm" type="button">Limpiar</button>
-          </div>
-          <pre class="serial-console" id="serialConsole">Enchufá el ESP32-CAM por USB, tocá ↻, elegí el COM y presioná "Abrir".</pre>
-          <p class="gyro-note">Recordá tocar <strong>Cerrar</strong> antes de subir código desde Arduino IDE.</p>
-        </section>
       </aside>
     </main>
   </div>
 
+  <script src="gimbal3d.js"></script>
+  <script src="demo3d.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

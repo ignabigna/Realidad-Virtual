@@ -31,8 +31,8 @@ body {
   display: flex;
   flex-direction: column;
   min-height: 100vh;
-  padding: 12px 16px;
-  gap: 12px;
+  padding: 8px 12px;
+  gap: 8px;
 }
 
 .topbar {
@@ -40,11 +40,11 @@ body {
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  gap: 8px;
   background: var(--surface);
   border: 1px solid var(--border);
-  border-radius: 12px;
-  padding: 10px 14px;
+  border-radius: 10px;
+  padding: 7px 12px;
 }
 
 .brand {
@@ -185,20 +185,117 @@ body {
 
 .main-grid {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 340px;
-  gap: 12px;
+  grid-template-columns: minmax(0, 1fr) 310px;
+  gap: 10px;
   flex: 1;
 }
 
 .viewer-card,
+.twin-card,
 .controls-card {
   background: var(--surface);
   border: 1px solid var(--border);
-  border-radius: 12px;
-  padding: 12px;
+  border-radius: 10px;
+  padding: 9px 10px;
   display: flex;
   flex-direction: column;
+  gap: 8px;
+}
+
+.twin-card {
+  position: absolute;
+  right: 10px;
+  bottom: 10px;
+  z-index: 10;
+  width: clamp(320px, 39%, 480px);
+  height: clamp(290px, 50%, 420px);
+  max-height: calc(100% - 52px);
+  background: rgba(19, 26, 38, 0.9);
+  backdrop-filter: blur(6px);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.58);
+  padding: 7px 8px;
+  gap: 6px;
+  cursor: default;
+}
+
+.twin-card[hidden] {
+  display: none;
+}
+
+.twin-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.twin-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.twin-stage {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  background: #060910;
+  border-radius: 8px;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  touch-action: none;
+  cursor: grab;
+}
+
+.twin-stage:active {
+  cursor: grabbing;
+}
+
+#twinCanvas {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+.twin-legend {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
   gap: 10px;
+  font-size: 0.75rem;
+  color: var(--muted);
+}
+
+.legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.legend-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  display: inline-block;
+}
+
+.legend-dot.cone {
+  background: var(--accent);
+}
+
+.legend-dot.flash {
+  background: #fde047;
+}
+
+.legend-dot.hand {
+  background: var(--ok);
+}
+
+.legend-hint {
+  margin-left: auto;
+  font-size: 0.72rem;
+  color: #64748b;
 }
 
 .viewer-stage {
@@ -286,22 +383,22 @@ kbd {
 }
 
 .controls-card {
-  gap: 14px;
+  gap: 8px;
 }
 
 .control-group {
   background: var(--surface-2);
   border: 1px solid var(--border);
-  border-radius: 10px;
-  padding: 12px;
+  border-radius: 8px;
+  padding: 8px 10px;
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 7px;
 }
 
 .control-group h2 {
   margin: 0;
-  font-size: 0.9rem;
+  font-size: 0.84rem;
   color: #cbd5e1;
 }
 
@@ -335,11 +432,11 @@ input[type="range"] {
 
 .dpad {
   display: grid;
-  grid-template-columns: repeat(3, 46px);
-  grid-template-rows: repeat(3, 40px);
-  gap: 6px;
+  grid-template-columns: repeat(3, 40px);
+  grid-template-rows: repeat(3, 32px);
+  gap: 4px;
   justify-content: center;
-  margin-top: 4px;
+  margin-top: 2px;
 }
 
 .btn-pad {
@@ -347,18 +444,22 @@ input[type="range"] {
   display: flex;
   align-items: center;
   justify-content: center;
-  font-size: 0.95rem;
+  font-size: 0.9rem;
 }
 
 .btn-center {
-  font-size: 0.78rem;
+  font-size: 0.75rem;
   color: var(--accent);
 }
 
 .vr-panel-actions {
   display: grid;
-  grid-template-columns: 1fr;
-  gap: 6px;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 5px;
+}
+
+.vr-panel-actions > button:first-child {
+  grid-column: 1 / -1;
 }
 
 .gyro-note {
@@ -437,7 +538,7 @@ input[type="range"] {
 
 .vision-capture img {
   width: 100%;
-  max-height: 140px;
+  max-height: 110px;
   object-fit: cover;
   border-radius: 6px;
   display: block;
@@ -501,6 +602,7 @@ input[type="range"] {
 }
 
 .app-shell.vr-active .topbar,
+.app-shell.vr-active .twin-card,
 .app-shell.vr-active .controls-card,
 .app-shell.vr-active .hint-bar {
   display: none;

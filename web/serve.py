@@ -493,6 +493,7 @@ class ServoPoseTracker:
         self._pan = 90
         self._tilt = 90
         self._light = 0
+        self._seq = 0
 
     @staticmethod
     def _clamp(val: int, lo: int, hi: int) -> int:
@@ -500,6 +501,7 @@ class ServoPoseTracker:
 
     def update_from_query(self, qs: dict):
         with self._lock:
+            prev = (self._pan, self._tilt, self._light)
             if "pan" in qs:
                 try:
                     self._pan = self._clamp(int(qs["pan"][0]), 0, 180)
@@ -525,6 +527,8 @@ class ServoPoseTracker:
                     self._pan = self._clamp(self._pan + 10, 0, 180)
                 if "right" in go:
                     self._pan = self._clamp(self._pan - 10, 0, 180)
+            if (self._pan, self._tilt, self._light) != prev:
+                self._seq += 1
 
     def update_from_json(self, body: bytes):
         if not body or not body.lstrip().startswith(b"{"):
@@ -534,16 +538,24 @@ class ServoPoseTracker:
         except Exception:
             return
         with self._lock:
+            prev = (self._pan, self._tilt, self._light)
             if isinstance(data.get("pan"), (int, float)):
                 self._pan = self._clamp(int(data["pan"]), 0, 180)
             if isinstance(data.get("tilt"), (int, float)):
                 self._tilt = self._clamp(int(data["tilt"]), 0, 180)
             if isinstance(data.get("light"), (int, float)):
                 self._light = self._clamp(int(data["light"]), 0, 255)
+            if (self._pan, self._tilt, self._light) != prev:
+                self._seq += 1
 
     def get_pose(self) -> dict:
         with self._lock:
-            return {"pan": self._pan, "tilt": self._tilt, "light": self._light}
+            return {
+                "pan": self._pan,
+                "tilt": self._tilt,
+                "light": self._light,
+                "seq": self._seq,
+            }
 
 
 POSE_TRACKER = ServoPoseTracker()
@@ -610,12 +622,14 @@ class ProyectoRVHandler(SimpleHTTPRequestHandler):
             try:
                 data = DISPLAY_CONTROLLER.set_target(requested)
                 data["vision"] = VISION_DETECTOR.get_state()
+                data["pose"] = POSE_TRACKER.get_pose()
                 self._send_json(200, json.dumps(data).encode("utf-8"))
             except ValueError as exc:
                 self._send_json(400, json.dumps({"ok": False, "error": str(exc)}).encode("utf-8"))
             return
         data = DISPLAY_CONTROLLER.get_state()
         data["vision"] = VISION_DETECTOR.get_state()
+        data["pose"] = POSE_TRACKER.get_pose()
         self._send_json(200, json.dumps(data).encode("utf-8"))
 
     def _handle_vision(self, parsed):

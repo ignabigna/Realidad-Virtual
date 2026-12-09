@@ -410,7 +410,7 @@ class VisionDetector:
         self._last_alert_mono: float = -999.0
         self._alert_seq: int = 0
         self._last_alert: dict | None = None
-        self._recent_alerts: deque[dict] = deque(maxlen=10)
+        self._recent_alerts: deque[dict] = deque(maxlen=20)
         self._live_boxes: list[dict] = []
         self._status: str = "Inactiva"
         self._last_error: str | None = None
@@ -762,5 +762,5 @@ class VisionDetector:
                 "error": self._last_error,
                 "liveBoxes": list(self._live_boxes),
                 "lastAlert": self._last_alert,
-                "recentAlerts": list(self._recent_alerts)[:5],
+                "recentAlerts": list(self._recent_alerts)[:15],
             }

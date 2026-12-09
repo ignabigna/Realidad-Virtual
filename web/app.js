@@ -9,6 +9,8 @@ const BLANK_IMG_SRC =
 
 const CONFIG = {
   defaultIp: "192.168.4.1",
+  centerPan: 90,
+  centerTilt: 45,
   throttleMs: 100, // ~10 Hz para no saturar el ESP32
   commandTimeoutMs: 1800,
   gyroAlpha: 0.15, // Filtro pasa-bajos
@@ -27,6 +29,10 @@ const state = {
     window.location.protocol === "file:",
   displayTarget: "pc",
   lastCalibrateSeq: 0,
+  lastPoseSeq: 0,
+  localPoseLockUntil: 0,
+  forcePoseSync: false,
+  forceLightSync: false,
   displayPollTimer: null,
   streamStartTimer: null,
   vrToastText: "",
@@ -46,6 +52,7 @@ const state = {
   pan: 90,
   tilt: 90,
   light: 0,
+  lastNonZeroLight: 255,
   lastSentPan: 90,
   lastSentTilt: 90,
   lastSentLight: 0,
@@ -67,11 +74,6 @@ const state = {
   dragging: false,
   dragLastX: 0,
   dragLastY: 0,
-  serialConnected: false,
-  serialPort: "",
-  serialSeq: 0,
-  serialPollTimer: null,
-  serialBuffer: [],
   vision: {
     available: false,
     enabled: false,
@@ -83,14 +85,18 @@ const state = {
     error: null,
     liveBoxes: [],
     lastAlert: null,
+    recentAlerts: [],
   },
   lastSeenAlertId: 0,
   visionAlertText: "",
   visionAlertUntil: 0,
+  twinVisible: true,
+  twinClearedAlertId: 0,
 };
 
 const el = {
   appShell: document.getElementById("appShell"),
+  mainGrid: document.getElementById("mainGrid"),
   statusDot: document.getElementById("statusDot"),
   statusText: document.getElementById("statusText"),
   ipInput: document.getElementById("ipInput"),
@@ -99,10 +105,19 @@ const el = {
   mobileModeBtn: document.getElementById("mobileModeBtn"),
   remoteCalibrateBtn: document.getElementById("remoteCalibrateBtn"),
   demoBtn: document.getElementById("demoBtn"),
+  demoScenarioBtn: document.getElementById("demoScenarioBtn"),
+  reportBtn: document.getElementById("reportBtn"),
+  twinToggleBtn: document.getElementById("twinToggleBtn"),
   vrBtn: document.getElementById("vrBtn"),
   viewerStage: document.getElementById("viewerStage"),
   viewerCanvas: document.getElementById("viewerCanvas"),
   mjpegSource: document.getElementById("mjpegSource"),
+  twinCard: document.getElementById("twinCard"),
+  twinStage: document.getElementById("twinStage"),
+  twinCanvas: document.getElementById("twinCanvas"),
+  twinPoseBadge: document.getElementById("twinPoseBadge"),
+  twinResetViewBtn: document.getElementById("twinResetViewBtn"),
+  twinClearPinsBtn: document.getElementById("twinClearPinsBtn"),
   hudMode: document.getElementById("hudMode"),
   hudAngles: document.getElementById("hudAngles"),
   hudLight: document.getElementById("hudLight"),
@@ -125,13 +140,6 @@ const el = {
   separationSlider: document.getElementById("separationSlider"),
   separationValue: document.getElementById("separationValue"),
   gyroStatus: document.getElementById("gyroStatus"),
-  serialBadge: document.getElementById("serialBadge"),
-  serialPortSelect: document.getElementById("serialPortSelect"),
-  serialRefreshBtn: document.getElementById("serialRefreshBtn"),
-  serialToggleBtn: document.getElementById("serialToggleBtn"),
-  serialResetBtn: document.getElementById("serialResetBtn"),
-  serialClearBtn: document.getElementById("serialClearBtn"),
-  serialConsole: document.getElementById("serialConsole"),
   visionCard: document.getElementById("visionCard"),
   visionBadge: document.getElementById("visionBadge"),
   visionToggleBtn: document.getElementById("visionToggleBtn"),
@@ -147,6 +155,63 @@ const el = {
 };
 
 const ctx = el.viewerCanvas.getContext("2d");
+const gimbalTwin =
+  state.isMasterPc && el.twinCanvas && typeof window.GimbalTwin3D === "function"
+    ? new window.GimbalTwin3D(el.twinCanvas)
+    : null;
+
+function playDemoRescueChime() {
+  if (!state.vision.sound) return;
+  try {
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) return;
+    const ac = new AudioCtx();
+    const t0 = ac.currentTime;
+    const playTone = (freq, start, dur) => {
+      const osc = ac.createOscillator();
+      const gain = ac.createGain();
+      osc.type = "sine";
+      osc.frequency.setValueAtTime(freq, start);
+      gain.gain.setValueAtTime(0.08, start);
+      gain.gain.exponentialRampToValueAtTime(0.001, start + dur);
+      osc.connect(gain);
+      gain.connect(ac.destination);
+      osc.start(start);
+      osc.stop(start + dur);
+    };
+    playTone(880, t0, 0.14);
+    playTone(1320, t0 + 0.13, 0.22);
+    setTimeout(() => ac.close().catch(() => {}), 500);
+  } catch (_) {
+    // Navegador sin gesto previo o sin Web Audio
+  }
+}
+
+const demoWorld =
+  typeof window.DemoWorld3D === "function"
+    ? new window.DemoWorld3D({
+        onTargetFound: (alertObj, scenario, summary) => {
+          playDemoRescueChime();
+          state.visionAlertText = `✓ RESCATE ${summary.found}/${summary.total} · ${alertObj.label}`;
+          state.visionAlertUntil = performance.now() + 3000;
+          updateTwinUI();
+        },
+      })
+    : null;
+
+function setDemoScenario(id) {
+  if (!demoWorld) return;
+  if (!demoWorld.setScenario(id)) return;
+  const sc = demoWorld.getScenario();
+  state.visionAlertText = "";
+  state.visionAlertUntil = 0;
+  state.pan = CONFIG.centerPan;
+  state.tilt = CONFIG.centerTilt;
+  state.lastSentPan = CONFIG.centerPan;
+  state.lastSentTilt = CONFIG.centerTilt;
+  showVrToast(`ESCENARIO ${sc.id}: ${sc.name.toUpperCase()}`, 1800);
+  updateUI();
+}
 
 function clamp(val, min, max) {
   return Math.max(min, Math.min(max, val));
@@ -202,20 +267,39 @@ function updateUI() {
   el.remoteCalibrateBtn.hidden = !state.isMasterPc || !state.useProxy;
 
   el.demoBtn.setAttribute("aria-pressed", String(state.demoMode));
+  if (el.reportBtn) {
+    el.reportBtn.hidden = !state.isMasterPc;
+  }
   el.vrBtn.setAttribute("aria-pressed", String(state.vrMode));
   el.appShell.classList.toggle("vr-active", state.vrMode);
   el.vrFloatingBar.hidden = !state.vrMode;
 
   el.statusDot.classList.remove("ok", "demo");
+  if (el.demoScenarioBtn) {
+    el.demoScenarioBtn.hidden = !state.demoMode || !demoWorld;
+    if (demoWorld) {
+      const sc = demoWorld.getScenario();
+      el.demoScenarioBtn.textContent = `Escenario ${sc.id}/2: ${sc.shortName}`;
+    }
+  }
   if (state.demoMode) {
     el.statusDot.classList.add("demo");
-    el.statusText.textContent = "Modo Demo activo (simulación sin ESP32-CAM)";
-    el.hudMode.textContent = state.vrMode ? "DEMO · VR" : "DEMO";
+    const sc = demoWorld ? demoWorld.getScenario() : null;
+    el.statusText.textContent = sc
+      ? `Modo Demo 3D — Escenario ${sc.id}: ${sc.name} (teclas 1 y 2 para cambiar · Espacio flash)`
+      : "Modo Demo activo (simulación sin ESP32-CAM)";
+    el.hudMode.textContent = sc
+      ? state.vrMode
+        ? `DEMO 3D · E${sc.id} · VR`
+        : `DEMO 3D · E${sc.id}`
+      : state.vrMode
+        ? "DEMO · VR"
+        : "DEMO";
   } else if (!isVideoAllowedHere()) {
     el.statusDot.classList.add("demo");
     if (state.isMasterPc) {
       el.statusText.textContent = "Modo Móvil activo — video derivado al celular (controles PC activos)";
-      el.hudMode.textContent = "MODO MÓVIL";
+      el.hudMode.textContent = state.vision.enabled ? "MODO MÓVIL · IA" : "MODO MÓVIL";
     } else {
       el.statusText.textContent = 'Video en la PC — activá "Modo Móvil" en la PC para verlo aquí';
       el.hudMode.textContent = "EN ESPERA";
@@ -243,7 +327,59 @@ function updateUI() {
   el.vrGyroBtn.textContent = state.gyroEnabled ? "Desactivar Giro" : "Activar Giroscopio";
 
   updateVisionUI();
+  updateTwinUI();
   requestRender();
+}
+
+function getVisibleTwinAlerts() {
+  const rawList =
+    Array.isArray(state.vision.recentAlerts) && state.vision.recentAlerts.length > 0
+      ? state.vision.recentAlerts
+      : state.vision.lastAlert
+        ? [state.vision.lastAlert]
+        : [];
+  return rawList.filter((a) => a && typeof a.id === "number" && a.id > state.twinClearedAlertId);
+}
+
+function updateTwinUI() {
+  const showTwin = Boolean(state.isMasterPc && state.twinVisible && !state.vrMode);
+  if (el.twinToggleBtn) {
+    el.twinToggleBtn.hidden = !state.isMasterPc;
+    el.twinToggleBtn.setAttribute("aria-pressed", String(state.twinVisible));
+    el.twinToggleBtn.textContent = state.twinVisible ? "Gemelo 3D: ON" : "Gemelo 3D";
+  }
+  if (el.twinCard) {
+    el.twinCard.hidden = !showTwin;
+  }
+  if (el.mainGrid) {
+    el.mainGrid.classList.toggle("with-twin", showTwin);
+  }
+  if (!showTwin || !gimbalTwin) return;
+
+  const demoTwin = state.demoMode && demoWorld ? demoWorld.getTwinSyncState() : null;
+  const visibleAlerts = demoTwin ? demoTwin.alerts : getVisibleTwinAlerts();
+  if (el.twinPoseBadge) {
+    const flashIcon = state.light > 0 ? " · ⚡" : "";
+    el.twinPoseBadge.textContent = `Pan ${Math.round(state.pan)}° · Tilt ${Math.round(state.tilt)}°${flashIcon}`;
+  }
+  if (el.twinClearPinsBtn) {
+    el.twinClearPinsBtn.textContent = `Limpiar (${visibleAlerts.length})`;
+    el.twinClearPinsBtn.disabled = visibleAlerts.length === 0;
+  }
+
+  gimbalTwin.resize();
+  gimbalTwin.setState({
+    pan: state.pan,
+    tilt: state.tilt,
+    light: state.light,
+    invertTilt: Boolean(state.demoMode),
+    visionEnabled: demoTwin ? true : state.vision.enabled,
+    streak: demoTwin ? demoTwin.streak : state.vision.streak,
+    confirmFrames: state.vision.confirmFrames,
+    liveBoxes: demoTwin ? demoTwin.liveBoxes : state.vision.liveBoxes,
+    alerts: visibleAlerts,
+    alertHot: performance.now() < state.visionAlertUntil,
+  });
 }
 
 function updateVisionUI() {
@@ -409,6 +545,7 @@ function applyVisionState(v, initial = false) {
     error: v.error || null,
     liveBoxes: Array.isArray(v.liveBoxes) ? v.liveBoxes : [],
     lastAlert: v.lastAlert || null,
+    recentAlerts: Array.isArray(v.recentAlerts) ? v.recentAlerts : [],
   };
 
   if (v.lastAlert && typeof v.lastAlert.id === "number") {
@@ -419,6 +556,7 @@ function applyVisionState(v, initial = false) {
       const a = v.lastAlert;
       state.visionAlertText = `⚠ ¡MANO DETECTADA! · Pan ${a.pan}° · Tilt ${a.tilt}°`;
       state.visionAlertUntil = performance.now() + 4500;
+      setTimeout(() => updateTwinUI(), 4550);
       if (state.isMasterPc && "Notification" in window && Notification.permission === "granted") {
         try {
           new Notification("Proyecto-RV — ¡Mano levantada detectada!", {
@@ -479,6 +617,31 @@ async function requestDesktopNotifications() {
   updateVisionUI();
 }
 
+function applyRemotePose(pose) {
+  if (!pose || state.demoMode) return;
+  let changed = false;
+  if (typeof pose.pan === "number") {
+    const nextPan = clamp(pose.pan, 0, 180);
+    if (nextPan !== state.pan) changed = true;
+    state.pan = nextPan;
+    state.lastSentPan = nextPan;
+  }
+  if (typeof pose.tilt === "number") {
+    const nextTilt = clamp(pose.tilt, 0, 180);
+    if (nextTilt !== state.tilt) changed = true;
+    state.tilt = nextTilt;
+    state.lastSentTilt = nextTilt;
+  }
+  if (typeof pose.light === "number") {
+    const nextLight = clamp(pose.light, 0, 255);
+    if (nextLight !== state.light) changed = true;
+    state.light = nextLight;
+    state.lastSentLight = nextLight;
+    if (nextLight >= 25) state.lastNonZeroLight = nextLight;
+  }
+  if (changed) updateUI();
+}
+
 async function pollDisplayMode(initial = false) {
   if (!state.useProxy) return;
   try {
@@ -491,6 +654,12 @@ async function pollDisplayMode(initial = false) {
       if (typeof data.calibrateSeq === "number") state.lastCalibrateSeq = data.calibrateSeq;
       if (typeof data.gyroEnabled === "boolean" && state.isMasterPc) {
         state.gyroEnabled = data.gyroEnabled;
+      }
+      if (data.pose && !state.demoMode) {
+        state.lastPoseSeq = Number(data.pose.seq || 0);
+        if (state.lastPoseSeq > 0) {
+          applyRemotePose(data.pose);
+        }
       }
       if (data.vision) applyVisionState(data.vision, true);
       return;
@@ -521,6 +690,18 @@ async function pollDisplayMode(initial = false) {
 
     if (typeof data.gyroEnabled === "boolean" && data.gyroEnabled !== state.gyroEnabled) {
       applyGyroState(data.gyroEnabled, true);
+    }
+
+    if (data.pose && typeof data.pose.seq === "number" && data.pose.seq > state.lastPoseSeq) {
+      state.lastPoseSeq = data.pose.seq;
+      if (
+        !state.demoMode &&
+        !state.dragging &&
+        !state.commandInFlight &&
+        performance.now() >= state.localPoseLockUntil
+      ) {
+        applyRemotePose(data.pose);
+      }
     }
 
     if (data.vision) {
@@ -561,7 +742,7 @@ async function triggerRemoteCalibrate() {
       // Ignorar fallo transitorio
     }
   }
-  centerServos();
+  centerServos(true);
   showVrToast("0° VR ENVIADO AL CELULAR", 2000);
 }
 
@@ -650,12 +831,14 @@ async function flushServoSync() {
 
   const params = [];
   if (state.supportsAbsoluteAngles) {
-    if (pan !== state.lastSentPan || tilt !== state.lastSentTilt) {
+    if (pan !== state.lastSentPan || tilt !== state.lastSentTilt || state.forcePoseSync) {
       params.push(`pan=${pan}`, `tilt=${tilt}`);
       state.lastSentPan = pan;
       state.lastSentTilt = tilt;
     }
+    state.forcePoseSync = false;
   } else {
+    state.forcePoseSync = false;
     // Compatibilidad con firmware original ("tesina") que solo acepta pasos de 10 grados
     const panDelta = pan - state.lastSentPan;
     const tiltDelta = tilt - state.lastSentTilt;
@@ -689,10 +872,11 @@ async function flushServoSync() {
     }
   }
 
-  if (light !== state.lastSentLight) {
+  if (light !== state.lastSentLight || state.forceLightSync) {
     params.push(`light=${light}`);
     state.lastSentLight = light;
   }
+  state.forceLightSync = false;
 
   if (params.length === 0) return;
 
@@ -709,11 +893,29 @@ async function flushServoSync() {
   }
 }
 
-function setPose(pan, tilt) {
+function setPose(pan, tilt, force = false) {
   state.pan = clamp(pan, 0, 180);
   state.tilt = clamp(tilt, 0, 180);
+  state.localPoseLockUntil = performance.now() + 900;
+  if (force) state.forcePoseSync = true;
   updateUI();
   scheduleServoSync();
+}
+
+function setLight(value, force = false) {
+  const next = clamp(Math.round(value), 0, 255);
+  if (next >= 25) state.lastNonZeroLight = next;
+  state.light = next;
+  state.localPoseLockUntil = performance.now() + 900;
+  if (force) state.forceLightSync = true;
+  updateUI();
+  scheduleServoSync();
+}
+
+function toggleFlash() {
+  const next = state.light > 0 ? 0 : (state.lastNonZeroLight || 255);
+  setLight(next, true);
+  showVrToast(next > 0 ? `FLASH ON (${next})` : "FLASH OFF", 1500);
 }
 
 function stepGo(dir) {
@@ -727,12 +929,35 @@ function stepGo(dir) {
   state.tilt = nextTilt;
   state.lastSentPan = Math.round(nextPan);
   state.lastSentTilt = Math.round(nextTilt);
+  state.localPoseLockUntil = performance.now() + 900;
   updateUI();
   sendHttpAction(`go=${encodeURIComponent(dir)}`, true);
 }
 
-function centerServos() {
-  setPose(90, 90);
+function centerServos(force = true) {
+  setPose(CONFIG.centerPan, CONFIG.centerTilt, force);
+}
+
+async function centerAllModes() {
+  if (state.useProxy && state.isMasterPc) {
+    try {
+      const res = await fetch("/vr/calibrate", { cache: "no-store" });
+      if (res.ok) {
+        const data = await res.json();
+        if (typeof data.calibrateSeq === "number") {
+          state.lastCalibrateSeq = data.calibrateSeq;
+        }
+      }
+    } catch (_) {
+      // Ignorar fallo transitorio
+    }
+  }
+  if (!state.isMasterPc && state.gyroEnabled) {
+    calibrateGyro(true);
+  } else {
+    centerServos(true);
+  }
+  showVrToast(`CENTRADO · Pan ${CONFIG.centerPan}° / Tilt ${CONFIG.centerTilt}°`, 1800);
 }
 
 /* ========= Modo VR, Pantalla Completa y Wake Lock ========= */
@@ -787,12 +1012,13 @@ function toggleVrMode(forceState = null) {
 function calibrateGyro(centerNow = true) {
   state.refAzimuth = null;
   state.refPitch = null;
-  state.filteredPan = 90;
-  state.filteredTilt = 90;
+  state.filteredPan = CONFIG.centerPan;
+  state.filteredTilt = CONFIG.centerTilt;
   if (centerNow) {
-    setPose(90, 90);
+    setPose(CONFIG.centerPan, CONFIG.centerTilt, true);
   }
-  el.gyroStatus.textContent = "0° calibrado: tu orientación actual es el centro (Pan 90° / Tilt 90°).";
+  el.gyroStatus.textContent =
+    `0° calibrado: tu orientación actual es el centro (Pan ${CONFIG.centerPan}° / Tilt ${CONFIG.centerTilt}°).`;
   showVrToast("0° VR FIJADO", 1800);
 }
 
@@ -867,8 +1093,13 @@ function handleDeviceOrientation(event) {
   const yawDelta = normalizeAngleDelta(azimuthDeg - state.refAzimuth);
   const pitchDelta = pitchDeg - state.refPitch;
 
-  const targetPan = clamp(90 - yawDelta, 0, 180);
-  const targetTilt = clamp(90 - pitchDelta * CONFIG.tiltSensitivity, 0, 180);
+  const targetPan = clamp(CONFIG.centerPan - yawDelta, 0, 180);
+  const pitchSign = state.demoMode ? 1 : -1;
+  const targetTilt = clamp(
+    CONFIG.centerTilt + pitchSign * pitchDelta * CONFIG.tiltSensitivity,
+    0,
+    180
+  );
 
   state.filteredPan = CONFIG.gyroAlpha * targetPan + (1 - CONFIG.gyroAlpha) * state.filteredPan;
   state.filteredTilt = CONFIG.gyroAlpha * targetTilt + (1 - CONFIG.gyroAlpha) * state.filteredTilt;
@@ -974,7 +1205,24 @@ async function toggleGyro() {
 }
 
 /* ========= Renderizado de Canvas (Normal, VR Split-Screen y Demo) ========= */
-function drawDemoScene(targetCtx, x, y, w, h, eyeOffsetPx = 0) {
+function drawDemoScene(targetCtx, x, y, w, h, eyeOffsetPx = 0, nowMs = performance.now()) {
+  if (demoWorld) {
+    const eyeOffsetMeters = eyeOffsetPx ? eyeOffsetPx * 0.012 : 0;
+    demoWorld.renderEye(
+      targetCtx,
+      x,
+      y,
+      w,
+      h,
+      state.pan,
+      state.tilt,
+      state.light,
+      nowMs,
+      eyeOffsetMeters
+    );
+    return;
+  }
+
   targetCtx.save();
   targetCtx.beginPath();
   targetCtx.rect(x, y, w, h);
@@ -988,8 +1236,8 @@ function drawDemoScene(targetCtx, x, y, w, h, eyeOffsetPx = 0) {
   targetCtx.fillRect(x, y, w, h);
 
   // Al mirar a la izquierda (pan > 90), el mundo se desplaza a la derecha (+X)
-  const panShift = ((state.pan - 90) / 90) * (w * 0.45) + eyeOffsetPx;
-  const tiltShift = ((state.tilt - 90) / 90) * (h * 0.45);
+  const panShift = ((state.pan - CONFIG.centerPan) / 90) * (w * 0.45) + eyeOffsetPx;
+  const tiltShift = ((state.tilt - CONFIG.centerTilt) / 90) * (h * 0.45);
   const cx = x + w / 2 + panShift;
   const cy = y + h / 2 + tiltShift;
 
@@ -1240,6 +1488,114 @@ function drawSecurityClock(targetCtx, x, y, w, h, hasLiveFrame) {
   targetCtx.restore();
 }
 
+function drawMobileRecognitionStage(targetCtx, x, y, w, h) {
+  targetCtx.save();
+  targetCtx.fillStyle = "#070a10";
+  targetCtx.fillRect(x, y, w, h);
+
+  const v = state.vision;
+  const alert = v.lastAlert;
+  const img = el.visionCaptureImg;
+  const hasCapture = Boolean(
+    alert &&
+      img &&
+      img.complete &&
+      img.naturalWidth > 1 &&
+      img.dataset.alertId === String(alert.id)
+  );
+  const now = performance.now();
+  const alertHot = now < state.visionAlertUntil;
+
+  if (hasCapture) {
+    const pad = 12;
+    const footerH = 54;
+    const availW = Math.max(40, w - pad * 2);
+    const availH = Math.max(40, h - footerH - pad * 2);
+    const imgRatio = img.naturalWidth / img.naturalHeight;
+    const boxRatio = availW / availH;
+
+    let drawW = availW;
+    let drawH = availH;
+    if (imgRatio > boxRatio) {
+      drawH = availW / imgRatio;
+    } else {
+      drawW = availH * imgRatio;
+    }
+    const drawX = x + (w - drawW) / 2;
+    const drawY = y + pad + (availH - drawH) / 2;
+
+    targetCtx.drawImage(img, drawX, drawY, drawW, drawH);
+
+    targetCtx.strokeStyle = alertHot
+      ? Math.floor(now / 280) % 2 === 0
+        ? "#ef4444"
+        : "#fef08a"
+      : "rgba(34, 197, 94, 0.55)";
+    targetCtx.lineWidth = alertHot ? 4 : 2;
+    targetCtx.strokeRect(drawX, drawY, drawW, drawH);
+
+    // Barra inferior con metadatos de la deteccion y estado vivo de la IA
+    targetCtx.fillStyle = "rgba(11, 15, 23, 0.88)";
+    targetCtx.fillRect(x, y + h - footerH, w, footerH);
+    targetCtx.strokeStyle = "rgba(255, 255, 255, 0.12)";
+    targetCtx.lineWidth = 1;
+    targetCtx.beginPath();
+    targetCtx.moveTo(x, y + h - footerH);
+    targetCtx.lineTo(x + w, y + h - footerH);
+    targetCtx.stroke();
+
+    const metaText =
+      `DETECCIÓN #${alert.id} · ${alert.dateTime} · Pan ${alert.pan}° · Tilt ${alert.tilt}° · ` +
+      `${Math.round(alert.confidence * 100)}% (${String(alert.source || "").toUpperCase()})`;
+    const aiText = v.enabled
+      ? `IA ACTIVA · ${v.status}`
+      : "IA INACTIVA · Activá IA para detectar nuevas manos desde el stream móvil";
+
+    targetCtx.fillStyle = "#86efac";
+    targetCtx.font = "700 13px ui-monospace, SFMono-Regular, Consolas, monospace";
+    targetCtx.fillText(metaText, x + 14, y + h - 31, Math.max(80, w - 28));
+
+    targetCtx.fillStyle = v.enabled ? "#93c5fd" : "#93a4bf";
+    targetCtx.font = "12px system-ui, sans-serif";
+    targetCtx.fillText(aiText, x + 14, y + h - 12, Math.max(80, w - 28));
+  } else {
+    targetCtx.textAlign = "center";
+    targetCtx.fillStyle = "#fde68a";
+    targetCtx.font = "700 16px system-ui, sans-serif";
+    targetCtx.fillText(
+      "Modo Móvil activo — Reconocimiento IA en pantalla principal",
+      x + w / 2,
+      y + h / 2 - 22
+    );
+
+    let subText = "Activá la IA o tocá 'Probar' para ver la captura de detección en grande aquí";
+    let subColor = "#93a4bf";
+    if (v.enabled) {
+      if (v.streak > 0) {
+        subText = `Confirmando mano levantada (${v.streak}/${v.confirmFrames})...`;
+        subColor = "#fde68a";
+      } else {
+        subText = `IA ACTIVA · ${v.status}`;
+        subColor = "#86efac";
+      }
+    }
+    targetCtx.fillStyle = subColor;
+    targetCtx.font = "600 13px system-ui, sans-serif";
+    targetCtx.fillText(subText, x + w / 2, y + h / 2 + 6);
+
+    targetCtx.fillStyle = "#64748b";
+    targetCtx.font = "12px ui-monospace, SFMono-Regular, Consolas, monospace";
+    targetCtx.fillText(
+      `Atajos PC: Enter centrar (${CONFIG.centerPan}°/${CONFIG.centerTilt}°) · Espacio flash · WASD servos`,
+      x + w / 2,
+      y + h / 2 + 34
+    );
+    targetCtx.textAlign = "start";
+  }
+
+  targetCtx.restore();
+}
+
 function renderFrame() {
   state.rafId = null;
 
@@ -1267,12 +1623,31 @@ function renderFrame() {
     el.mjpegSource.complete &&
     el.mjpegSource.naturalWidth > 1;
 
+  const now = performance.now();
+  if (state.demoMode && demoWorld) {
+    demoWorld.update(now, state.pan, state.tilt, state.light);
+    if (gimbalTwin && state.isMasterPc && state.twinVisible && !state.vrMode) {
+      const demoTwin = demoWorld.getTwinSyncState();
+      gimbalTwin.setState({
+        pan: state.pan,
+        tilt: state.tilt,
+        light: state.light,
+        invertTilt: true,
+        visionEnabled: true,
+        streak: demoTwin.streak,
+        liveBoxes: demoTwin.liveBoxes,
+        alerts: demoTwin.alerts,
+        alertHot: now < state.visionAlertUntil,
+      });
+    }
+  }
+
   if (state.vrMode) {
     const gap = state.vrSeparationPx;
     const eyeW = Math.max(1, (w - gap) / 2);
     if (state.demoMode) {
-      drawDemoScene(ctx, 0, 0, eyeW, h, -6);
-      drawDemoScene(ctx, eyeW + gap, 0, eyeW, h, 6);
+      drawDemoScene(ctx, 0, 0, eyeW, h, -6, now);
+      drawDemoScene(ctx, eyeW + gap, 0, eyeW, h, 6, now);
     } else if (hasLiveFrame) {
       drawStreamFit(ctx, el.mjpegSource, 0, 0, eyeW, h);
       drawStreamFit(ctx, el.mjpegSource, eyeW + gap, 0, eyeW, h);
@@ -1286,9 +1661,11 @@ function renderFrame() {
     ctx.fillRect(eyeW, 0, gap, h);
   } else {
     if (state.demoMode) {
-      drawDemoScene(ctx, 0, 0, w, h);
+      drawDemoScene(ctx, 0, 0, w, h, 0, now);
     } else if (hasLiveFrame) {
       drawStreamFit(ctx, el.mjpegSource, 0, 0, w, h);
+    } else if (state.isMasterPc && !isVideoAllowedHere() && state.displayTarget === "mobile") {
+      drawMobileRecognitionStage(ctx, 0, 0, w, h);
     } else {
       drawNoSignal(ctx, 0, 0, w, h);
     }
@@ -1297,169 +1674,174 @@ function renderFrame() {
 
   state.needsRender = false;
 
-  // Solo animamos en bucle continuo cuando hay un stream MJPEG vivo
-  if (hasLiveFrame) {
+  const hasActiveBanner =
+    (state.visionAlertText && now < state.visionAlertUntil) ||
+    (state.vrToastText && now < state.vrToastUntil);
+
+  // Animamos en bucle continuo cuando hay stream MJPEG vivo, Modo Demo 3D o banner temporal
+  if ((hasLiveFrame || hasActiveBanner || (state.demoMode && demoWorld)) && !document.hidden) {
     state.rafId = requestAnimationFrame(renderFrame);
   }
 }
 
-/* ========= Monitor Serie USB (via serve.py) ========= */
-function updateSerialUI() {
-  el.serialBadge.textContent = state.serialConnected ? state.serialPort : "Cerrado";
-  el.serialBadge.classList.toggle("ok", state.serialConnected);
-  el.serialToggleBtn.textContent = state.serialConnected ? "Cerrar" : "Abrir";
-  el.serialToggleBtn.classList.toggle("btn-danger", state.serialConnected);
-  el.serialToggleBtn.classList.toggle("btn-primary", !state.serialConnected);
-  el.serialResetBtn.disabled = !state.serialConnected;
-  el.serialPortSelect.disabled = state.serialConnected;
+/* ========= Generador de Reporte HTML Offline ========= */
+function escapeHtml(str) {
+  return String(str ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
 }
 
-function appendSerialLines(items) {
-  if (!items || items.length === 0) return;
-  const nearBottom =
-    el.serialConsole.scrollHeight - el.serialConsole.scrollTop - el.serialConsole.clientHeight < 36;
-
-  for (const item of items) {
-    state.serialBuffer.push(`[${item.ts}] ${item.text}`);
-  }
-  if (state.serialBuffer.length > 250) {
-    state.serialBuffer.splice(0, state.serialBuffer.length - 250);
-  }
-  el.serialConsole.textContent = state.serialBuffer.join("\n");
-  if (nearBottom) {
-    el.serialConsole.scrollTop = el.serialConsole.scrollHeight;
-  }
-}
-
-async function refreshSerialPorts() {
-  if (!state.useProxy) {
-    el.serialConsole.textContent = "Ejecutá python serve.py para habilitar el Monitor Serie USB.";
-    return;
-  }
+async function fetchImageAsDataUrl(url) {
   try {
-    const res = await fetch("/serial/ports", { cache: "no-store" });
-    if (!res.ok) return;
-    const data = await res.json();
-    const ports = Array.isArray(data.ports) ? data.ports : [];
-    const current = el.serialPortSelect.value || data.port || "";
-
-    el.serialPortSelect.innerHTML = "";
-    if (ports.length === 0) {
-      const opt = document.createElement("option");
-      opt.value = "";
-      opt.textContent = "Sin puertos COM";
-      el.serialPortSelect.appendChild(opt);
-    } else {
-      for (const p of ports) {
-        const opt = document.createElement("option");
-        opt.value = p;
-        opt.textContent = p;
-        el.serialPortSelect.appendChild(opt);
-      }
-      if (ports.includes(current)) {
-        el.serialPortSelect.value = current;
-      }
-    }
-
-    state.serialConnected = Boolean(data.connected);
-    state.serialPort = data.port || "";
-    updateSerialUI();
-    if (state.serialConnected) startSerialPolling();
-  } catch (_) {
-    // Ignorar fallo transitorio
-  }
-}
-
-function startSerialPolling() {
-  clearInterval(state.serialPollTimer);
-  pollSerialLogs();
-  state.serialPollTimer = setInterval(pollSerialLogs, 350);
-}
-
-function stopSerialPolling() {
-  clearInterval(state.serialPollTimer);
-  state.serialPollTimer = null;
-}
-
-async function pollSerialLogs() {
-  if (!state.useProxy) return;
-  try {
-    const res = await fetch(`/serial/logs?after=${state.serialSeq}`, { cache: "no-store" });
-    if (!res.ok) return;
-    const snap = await res.json();
-    if (typeof snap.nextSeq === "number") {
-      state.serialSeq = snap.nextSeq;
-    }
-    if (Array.isArray(snap.lines) && snap.lines.length > 0) {
-      appendSerialLines(snap.lines);
-    }
-    if (!snap.connected && state.serialConnected) {
-      state.serialConnected = false;
-      state.serialPort = "";
-      stopSerialPolling();
-      updateSerialUI();
-    }
-  } catch (_) {
-    // Servidor local reiniciandose o cerrado
-  }
-}
-
-async function toggleSerialConnection() {
-  if (!state.useProxy) {
-    el.serialConsole.textContent = "Iniciá python serve.py para abrir puertos COM.";
-    return;
-  }
-
-  if (state.serialConnected) {
-    await fetch("/serial/disconnect", { cache: "no-store" }).catch(() => {});
-    state.serialConnected = false;
-    state.serialPort = "";
-    stopSerialPolling();
-    await pollSerialLogs();
-    updateSerialUI();
-    return;
-  }
-
-  const port = el.serialPortSelect.value;
-  if (!port) {
-    await refreshSerialPorts();
-    if (!el.serialPortSelect.value) {
-      el.serialConsole.textContent = "No se detectó ningún puerto COM conectado por USB.";
-      return;
-    }
-  }
-
-  const chosenPort = el.serialPortSelect.value;
-  try {
-    const res = await fetch(`/serial/connect?port=${encodeURIComponent(chosenPort)}&baud=115200`, {
-      cache: "no-store",
+    const res = await fetch(url, { cache: "no-store" });
+    if (!res.ok) return null;
+    const blob = await res.blob();
+    return await new Promise((resolve) => {
+      const reader = new FileReader();
+      reader.onloadend = () => resolve(typeof reader.result === "string" ? reader.result : null);
+      reader.onerror = () => resolve(null);
+      reader.readAsDataURL(blob);
     });
-    const data = await res.json();
-    if (!res.ok || !data.ok) {
-      appendSerialLines([{ ts: new Date().toLocaleTimeString(), text: data.message || "Error al abrir puerto" }]);
-      return;
+  } catch (_) {
+    return null;
+  }
+}
+
+async function generateSessionReport() {
+  const now = new Date();
+  const pad = (n) => String(n).padStart(2, "0");
+  const stampFile =
+    `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}_` +
+    `${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
+  const stampDisplay = formatSecurityTimestamp(now);
+
+  const alerts =
+    Array.isArray(state.vision.recentAlerts) && state.vision.recentAlerts.length > 0
+      ? [...state.vision.recentAlerts]
+      : state.vision.lastAlert
+        ? [state.vision.lastAlert]
+        : [];
+
+  let twinSnapshot = null;
+  if (el.twinCanvas && !el.twinCard.hidden && el.twinCanvas.width > 1 && el.twinCanvas.height > 1) {
+    try {
+      twinSnapshot = el.twinCanvas.toDataURL("image/png");
+    } catch (_) {
+      twinSnapshot = null;
     }
-    state.serialConnected = true;
-    state.serialPort = chosenPort;
-    updateSerialUI();
-    startSerialPolling();
-  } catch (err) {
-    appendSerialLines([{ ts: new Date().toLocaleTimeString(), text: `Error de red: ${err.message}` }]);
   }
-}
 
-async function resetEspViaSerial() {
-  if (!state.serialConnected) return;
-  await fetch("/serial/reset", { cache: "no-store" }).catch(() => {});
-  pollSerialLogs();
-}
-
-async function clearSerialConsole() {
-  state.serialBuffer = [];
-  el.serialConsole.textContent = "";
-  if (state.useProxy) {
-    await fetch("/serial/clear", { cache: "no-store" }).catch(() => {});
+  const embeddedAlerts = [];
+  for (const a of alerts) {
+    const dataUrl = a.captureUrl ? await fetchImageAsDataUrl(`${a.captureUrl}?id=${a.id}`) : null;
+    embeddedAlerts.push({ ...a, dataUrl });
   }
+
+  const modeLabel = state.demoMode
+    ? demoWorld
+      ? `Modo Demo 3D (Escenario ${demoWorld.getScenario().id}: ${demoWorld.getScenario().name})`
+      : "Modo Demo"
+    : state.displayTarget === "mobile"
+      ? "Modo Móvil (VR)"
+      : "Modo PC";
+  const sourceLabel = state.vision.source === "webcam" ? "Webcam PC" : `ESP32-CAM (${state.ip})`;
+
+  const rowsHtml =
+    embeddedAlerts.length > 0
+      ? embeddedAlerts
+          .map(
+            (a) => `
+          <article class="card">
+            <div class="card-meta">
+              <strong>Detección #${escapeHtml(a.id)}</strong>
+              <span>${escapeHtml(a.dateTime || a.ts)}</span>
+              <span>Pan ${escapeHtml(a.pan)}° · Tilt ${escapeHtml(a.tilt)}°</span>
+              <span>Confianza ${Math.round((a.confidence || 0) * 100)}% (${escapeHtml(a.fingers || 0)} dedos)</span>
+              <span>Fuente: ${escapeHtml(String(a.source || "").toUpperCase())}</span>
+            </div>
+            ${
+              a.dataUrl
+                ? `<img src="${a.dataUrl}" alt="Captura detección #${escapeHtml(a.id)}" />`
+                : `<p class="muted">Captura no disponible (${escapeHtml(a.captureFile || "sin archivo")})</p>`
+            }
+          </article>`
+          )
+          .join("\n")
+      : `<p class="empty">No se registraron detecciones de mano levantada en esta sesión.</p>`;
+
+  const reportHtml = `<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <title>Reporte Proyecto-RV — ${escapeHtml(stampDisplay)}</title>
+  <style>
+    body { font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; background: #0b0f17; color: #e8eef8; margin: 0; padding: 24px; }
+    .wrap { max-width: 980px; margin: 0 auto; }
+    header { display: flex; justify-content: space-between; align-items: center; gap: 12px; border-bottom: 1px solid #2a364d; padding-bottom: 14px; margin-bottom: 18px; }
+    h1 { margin: 0; font-size: 1.4rem; }
+    .sub { color: #93a4bf; font-size: 0.9rem; margin-top: 4px; }
+    .print-btn { background: #3b82f6; color: #fff; border: none; border-radius: 8px; padding: 8px 14px; font-weight: 600; cursor: pointer; }
+    .kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 10px; margin-bottom: 20px; }
+    .kpi { background: #131a26; border: 1px solid #2a364d; border-radius: 10px; padding: 12px; }
+    .kpi span { display: block; color: #93a4bf; font-size: 0.78rem; }
+    .kpi strong { font-size: 1.05rem; color: #f8fafc; }
+    .twin-box { background: #131a26; border: 1px solid #2a364d; border-radius: 10px; padding: 12px; margin-bottom: 20px; }
+    .twin-box img { width: 100%; max-height: 320px; object-fit: contain; border-radius: 8px; background: #060910; display: block; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(290px, 1fr)); gap: 12px; }
+    .card { background: #131a26; border: 1px solid #2a364d; border-radius: 10px; padding: 12px; }
+    .card-meta { display: flex; flex-wrap: wrap; gap: 6px 12px; font-size: 0.82rem; color: #cbd5e1; margin-bottom: 8px; }
+    .card img { width: 100%; border-radius: 6px; border: 1px solid #2a364d; display: block; }
+    .empty, .muted { color: #93a4bf; }
+    @media print {
+      body { background: #fff; color: #111; }
+      .print-btn { display: none; }
+      .kpi, .twin-box, .card { background: #fff; border-color: #cbd5e1; color: #111; break-inside: avoid; }
+      .sub, .kpi span, .card-meta { color: #334155; }
+      .kpi strong { color: #0f172a; }
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <div>
+        <h1>Proyecto-RV — Reporte de Exploración y Detección IA</h1>
+        <div class="sub">Generado: ${escapeHtml(stampDisplay)}</div>
+      </div>
+      <button class="print-btn" onclick="window.print()">Imprimir / Guardar PDF</button>
+    </header>
+    <section class="kpis">
+      <div class="kpi"><span>Modo de operación</span><strong>${escapeHtml(modeLabel)}</strong></div>
+      <div class="kpi"><span>Fuente de video</span><strong>${escapeHtml(sourceLabel)}</strong></div>
+      <div class="kpi"><span>Pose actual</span><strong>Pan ${Math.round(state.pan)}° · Tilt ${Math.round(state.tilt)}°</strong></div>
+      <div class="kpi"><span>Flash LED</span><strong>${Math.round(state.light)} / 255</strong></div>
+      <div class="kpi"><span>Manos detectadas</span><strong>${embeddedAlerts.length}</strong></div>
+    </section>
+    ${
+      twinSnapshot
+        ? `<section class="twin-box"><h2>Mapa Espacial 3D (Estado del Gimbal y Detecciones)</h2><img src="${twinSnapshot}" alt="Vista 3D del gimbal" /></section>`
+        : ""
+    }
+    <section>
+      <h2>Historial de Detecciones (${embeddedAlerts.length})</h2>
+      <div class="grid">${rowsHtml}</div>
+    </section>
+  </div>
+</body>
+</html>`;
+
+  const blob = new Blob([reportHtml], { type: "text/html;charset=utf-8" });
+  const blobUrl = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = blobUrl;
+  a.download = `reporte_proyecto_rv_${stampFile}.html`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(blobUrl), 2500);
+  showVrToast(`REPORTE GENERADO (${embeddedAlerts.length} det.)`, 2200);
 }
 
 /* ========= Eventos UI ========= */
@@ -1494,20 +1876,73 @@ el.visionSourceSelect.addEventListener("change", (e) => {
     source: e.target.value,
     rotation: String(state.rotationDeg),
   });
+  e.target.blur();
 });
 el.visionSoundBtn.addEventListener("click", () => {
   sendVisionConfig({ sound: state.vision.sound ? "0" : "1" });
 });
 el.visionNotifyBtn.addEventListener("click", requestDesktopNotifications);
 el.visionTestBtn.addEventListener("click", simulateVisionAlert);
+el.visionCaptureImg.addEventListener("load", () => requestRender());
 el.ipInput.addEventListener("keydown", (e) => {
-  if (e.key === "Enter") connectToIp();
+  if (e.key === "Enter") {
+    e.preventDefault();
+    connectToIp();
+    el.ipInput.blur();
+  }
 });
 
 el.demoBtn.addEventListener("click", () => {
   state.demoMode = !state.demoMode;
+  if (state.demoMode) {
+    if (demoWorld) demoWorld.setScenario(1);
+    state.pan = CONFIG.centerPan;
+    state.tilt = CONFIG.centerTilt;
+    state.lastSentPan = CONFIG.centerPan;
+    state.lastSentTilt = CONFIG.centerTilt;
+    if (demoWorld) {
+      const sc = demoWorld.getScenario();
+      showVrToast(`ESCENARIO ${sc.id}: ${sc.name.toUpperCase()}`, 1800);
+    }
+  }
   startStream();
 });
+
+if (el.demoScenarioBtn) {
+  el.demoScenarioBtn.addEventListener("click", () => {
+    if (!demoWorld) return;
+    setDemoScenario(demoWorld.scenarioId === 1 ? 2 : 1);
+  });
+}
+
+if (el.reportBtn) {
+  el.reportBtn.addEventListener("click", generateSessionReport);
+}
+
+if (el.twinToggleBtn) {
+  el.twinToggleBtn.addEventListener("click", () => {
+    state.twinVisible = !state.twinVisible;
+    updateUI();
+  });
+}
+
+if (el.twinResetViewBtn && gimbalTwin) {
+  el.twinResetViewBtn.addEventListener("click", () => gimbalTwin.resetView());
+}
+
+if (el.twinClearPinsBtn) {
+  el.twinClearPinsBtn.addEventListener("click", () => {
+    if (state.demoMode && demoWorld) {
+      demoWorld.resetCurrentTargets();
+      updateUI();
+      return;
+    }
+    const visible = getVisibleTwinAlerts();
+    const maxId = visible.reduce((acc, a) => Math.max(acc, a.id || 0), state.twinClearedAlertId);
+    state.twinClearedAlertId = maxId;
+    updateUI();
+  });
+}
 
 el.vrBtn.addEventListener("click", () => toggleVrMode());
 el.vrExitBtn.addEventListener("click", () => toggleVrMode(false));
@@ -1518,18 +1953,10 @@ el.vrCalibrate5sBtn.addEventListener("click", () => startCalibrateCountdown(5));
 el.calibrateBtn.addEventListener("click", () => calibrateGyro(true));
 el.gyroToggleBtn.addEventListener("click", toggleGyro);
 el.vrGyroBtn.addEventListener("click", toggleGyro);
-el.serialRefreshBtn.addEventListener("click", refreshSerialPorts);
-el.serialToggleBtn.addEventListener("click", toggleSerialConnection);
-el.serialResetBtn.addEventListener("click", resetEspViaSerial);
-el.serialClearBtn.addEventListener("click", clearSerialConsole);
 
 el.panSlider.addEventListener("input", (e) => setPose(Number(e.target.value), state.tilt));
 el.tiltSlider.addEventListener("input", (e) => setPose(state.pan, Number(e.target.value)));
-el.lightSlider.addEventListener("input", (e) => {
-  state.light = clamp(Number(e.target.value), 0, 255);
-  updateUI();
-  scheduleServoSync();
-});
+el.lightSlider.addEventListener("input", (e) => setLight(Number(e.target.value)));
 
 el.separationSlider.addEventListener("input", (e) => {
   state.vrSeparationPx = clamp(Number(e.target.value), 0, 40);
@@ -1539,11 +1966,11 @@ el.separationSlider.addEventListener("input", (e) => {
 document.querySelectorAll("[data-go]").forEach((btn) => {
   btn.addEventListener("click", () => stepGo(btn.dataset.go));
 });
-el.centerBtn.addEventListener("click", centerServos);
+el.centerBtn.addEventListener("click", centerAllModes);
 
 // Arrastre con mouse o tactil sobre el visor
 el.viewerStage.addEventListener("pointerdown", (e) => {
-  if (e.target.closest("button")) return;
+  if (e.target.closest("button") || e.target.closest("#twinCard")) return;
   state.dragging = true;
   state.dragLastX = e.clientX;
   state.dragLastY = e.clientY;
@@ -1570,11 +1997,42 @@ el.viewerStage.addEventListener("pointercancel", () => {
 window.addEventListener("keydown", (e) => {
   if (
     document.activeElement === el.ipInput ||
-    document.activeElement === el.serialPortSelect ||
     document.activeElement === el.visionSourceSelect
   ) {
     return;
   }
+
+  if (e.key === "Enter") {
+    e.preventDefault();
+    if (document.activeElement && document.activeElement.tagName === "BUTTON") {
+      document.activeElement.blur();
+    }
+    if (!e.repeat) centerAllModes();
+    return;
+  }
+
+  if (e.code === "Space" || e.key === " ") {
+    e.preventDefault();
+    if (document.activeElement && document.activeElement.tagName === "BUTTON") {
+      document.activeElement.blur();
+    }
+    if (!e.repeat) toggleFlash();
+    return;
+  }
+
+  if (state.demoMode && demoWorld) {
+    if (e.key === "1" || e.code === "Digit1" || e.code === "Numpad1") {
+      e.preventDefault();
+      if (!e.repeat) setDemoScenario(1);
+      return;
+    }
+    if (e.key === "2" || e.code === "Digit2" || e.code === "Numpad2") {
+      e.preventDefault();
+      if (!e.repeat) setDemoScenario(2);
+      return;
+    }
+  }
+
   const key = e.key.toLowerCase();
   const dirMap = {
     w: "up",
@@ -1594,7 +2052,7 @@ window.addEventListener("keydown", (e) => {
     state.lastKeyStepTs = now;
     stepGo(dirMap[key]);
   } else if (key === "r") {
-    centerServos();
+    centerAllModes();
   } else if (key === "c") {
     triggerRemoteCalibrate();
   } else if (key === "v") {
@@ -1608,6 +2066,9 @@ window.addEventListener("keydown", (e) => {
 
 if (typeof ResizeObserver === "function") {
   new ResizeObserver(() => requestRender()).observe(el.viewerStage);
+  if (el.twinStage && gimbalTwin) {
+    new ResizeObserver(() => gimbalTwin.resize()).observe(el.twinStage);
+  }
 }
 
 /* ========= Inicializacion ========= */
@@ -1617,11 +2078,10 @@ async function attachLocalProxy() {
   if (state.isMasterPc) {
     sendVisionConfig({ rotation: String(state.rotationDeg) });
   }
+  fetchInitialStatus();
   clearInterval(state.displayPollTimer);
   state.displayPollTimer = setInterval(() => pollDisplayMode(false), CONFIG.displayPollMs);
-  refreshSerialPorts();
   updateUI();
-  updateSerialUI();
   startStream(0);
 }
 
@@ -1632,7 +2092,6 @@ async function attachLocalProxy() {
     await attachLocalProxy();
   } else {
     updateUI();
-    updateSerialUI();
     startStream(0);
     // Si se abrio por HTTP antes de que termine de arrancar serve.py, reintenta automaticamente
     if (window.location.protocol.startsWith("http")) {
