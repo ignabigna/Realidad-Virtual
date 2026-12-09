@@ -23,23 +23,44 @@ from urllib.parse import parse_qs, urlencode, urlparse
 import urllib.request
 
 WEB_DIR = Path(__file__).resolve().parent
+if str(WEB_DIR) not in sys.path:
+    sys.path.insert(0, str(WEB_DIR))
+import vision_detector
+
 CERTS_DIR = WEB_DIR / "certs"
 DEFAULT_ESP_IP = "192.168.4.1"
+ESP_SUBNET_PREFIX = "192.168.4."
+DEFAULT_MOBILE_HOST = "192.168.4.2"
 PORT = 8080
 HTTPS_PORT = 8443
 HOST_RE = re.compile(r"^[a-zA-Z0-9.-]+$")
 COM_RE = re.compile(r"^COM\d+$", re.IGNORECASE)
+CAPTURE_NAME_RE = re.compile(r"^[a-zA-Z0-9._-]+\.jpg$")
 DIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
-def get_lan_ip() -> str | None:
-    """Obtiene la IP local de red (util para abrir la web desde el celular)."""
+def get_esp_network_ip() -> str | None:
+    """Devuelve unicamente la IP de la PC dentro de la red Proyecto-RV (192.168.4.x)."""
+    candidates: list[str] = []
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-            sock.connect(("192.168.4.1", 80))
-            return sock.getsockname()[0]
+            sock.connect((DEFAULT_ESP_IP, 80))
+            candidates.append(sock.getsockname()[0])
     except OSError:
-        return None
+        pass
+
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            ip = info[4][0]
+            if ip not in candidates:
+                candidates.append(ip)
+    except OSError:
+        pass
+
+    for ip in candidates:
+        if ip.startswith(ESP_SUBNET_PREFIX):
+            return ip
+    return None
 
 
 def _find_openssl() -> str | None:
@@ -55,8 +76,8 @@ def _find_openssl() -> str | None:
     return None
 
 
-def ensure_https_cert(lan_ip: str | None) -> tuple[Path, Path] | None:
-    """Genera un certificado autofirmado local en web/certs/ usando openssl."""
+def ensure_https_cert(esp_ip: str | None = None) -> tuple[Path, Path] | None:
+    """Genera un certificado autofirmado estable en web/certs/ para localhost y 192.168.4.x."""
     openssl_bin = _find_openssl()
     if not openssl_bin:
         return None
@@ -74,8 +95,8 @@ def ensure_https_cert(lan_ip: str | None) -> tuple[Path, Path] | None:
         "IP:192.168.4.4",
         "IP:192.168.4.5",
     ]
-    if lan_ip and f"IP:{lan_ip}" not in san_entries:
-        san_entries.append(f"IP:{lan_ip}")
+    if esp_ip and esp_ip.startswith(ESP_SUBNET_PREFIX) and f"IP:{esp_ip}" not in san_entries:
+        san_entries.append(f"IP:{esp_ip}")
     san_str = ",".join(san_entries)
 
     if cert_path.is_file() and key_path.is_file() and san_meta.is_file():
@@ -383,6 +404,7 @@ class DisplayController:
         self.target: str = "pc"
         self.epoch: int = 0
         self.calibrate_seq: int = 0
+        self.gyro_enabled: bool = False
         self._active_stream_resp = None
 
     def get_state(self) -> dict:
@@ -391,6 +413,7 @@ class DisplayController:
                 "target": self.target,
                 "epoch": self.epoch,
                 "calibrateSeq": self.calibrate_seq,
+                "gyroEnabled": self.gyro_enabled,
             }
 
     def set_target(self, target: str) -> dict:
@@ -408,6 +431,7 @@ class DisplayController:
                 "target": self.target,
                 "epoch": self.epoch,
                 "calibrateSeq": self.calibrate_seq,
+                "gyroEnabled": self.gyro_enabled,
             }
         self._close_resp_safely(resp_to_close)
         return state
@@ -416,6 +440,11 @@ class DisplayController:
         with self._lock:
             self.calibrate_seq += 1
             return {"ok": True, "calibrateSeq": self.calibrate_seq}
+
+    def set_gyro_enabled(self, enabled: bool) -> dict:
+        with self._lock:
+            self.gyro_enabled = bool(enabled)
+            return {"ok": True, "gyroEnabled": self.gyro_enabled}
 
     def register_stream(self, resp):
         old_resp = None
@@ -456,13 +485,79 @@ class DisplayController:
 DISPLAY_CONTROLLER = DisplayController()
 
 
+class ServoPoseTracker:
+    """Mantiene el ultimo angulo Pan/Tilt/Luz conocido para registrar alertas."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._pan = 90
+        self._tilt = 90
+        self._light = 0
+
+    @staticmethod
+    def _clamp(val: int, lo: int, hi: int) -> int:
+        return max(lo, min(hi, val))
+
+    def update_from_query(self, qs: dict):
+        with self._lock:
+            if "pan" in qs:
+                try:
+                    self._pan = self._clamp(int(qs["pan"][0]), 0, 180)
+                except ValueError:
+                    pass
+            if "tilt" in qs:
+                try:
+                    self._tilt = self._clamp(int(qs["tilt"][0]), 0, 180)
+                except ValueError:
+                    pass
+            if "light" in qs:
+                try:
+                    self._light = self._clamp(int(qs["light"][0]), 0, 255)
+                except ValueError:
+                    pass
+            if "go" in qs:
+                go = qs["go"][0].lower()
+                if "up" in go:
+                    self._tilt = self._clamp(self._tilt + 10, 0, 180)
+                if "down" in go:
+                    self._tilt = self._clamp(self._tilt - 10, 0, 180)
+                if "left" in go:
+                    self._pan = self._clamp(self._pan + 10, 0, 180)
+                if "right" in go:
+                    self._pan = self._clamp(self._pan - 10, 0, 180)
+
+    def update_from_json(self, body: bytes):
+        if not body or not body.lstrip().startswith(b"{"):
+            return
+        try:
+            data = json.loads(body.decode("utf-8", errors="ignore"))
+        except Exception:
+            return
+        with self._lock:
+            if isinstance(data.get("pan"), (int, float)):
+                self._pan = self._clamp(int(data["pan"]), 0, 180)
+            if isinstance(data.get("tilt"), (int, float)):
+                self._tilt = self._clamp(int(data["tilt"]), 0, 180)
+            if isinstance(data.get("light"), (int, float)):
+                self._light = self._clamp(int(data["light"]), 0, 255)
+
+    def get_pose(self) -> dict:
+        with self._lock:
+            return {"pan": self._pan, "tilt": self._tilt, "light": self._light}
+
+
+POSE_TRACKER = ServoPoseTracker()
+VISION_DETECTOR = vision_detector.VisionDetector(pose_provider=POSE_TRACKER.get_pose)
+
+
 class ProyectoRVHandler(SimpleHTTPRequestHandler):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, directory=str(WEB_DIR), **kwargs)
 
     def do_GET(self):
         parsed = urlparse(self.path)
-        if parsed.path.lower().startswith("/certs"):
+        lower_path = parsed.path.lower()
+        if lower_path.startswith("/certs") or lower_path.startswith("/models"):
             self._send_json(403, b'{"error":"Forbidden"}')
             return
         if parsed.path == "/favicon.ico":
@@ -478,6 +573,24 @@ class ProyectoRVHandler(SimpleHTTPRequestHandler):
         if parsed.path == "/vr/calibrate":
             data = DISPLAY_CONTROLLER.trigger_calibrate()
             self._send_json(200, json.dumps(data).encode("utf-8"))
+            return
+        if parsed.path == "/vr/gyro":
+            qs = parse_qs(parsed.query, keep_blank_values=True)
+            if "enabled" in qs:
+                enabled = qs["enabled"][0].strip().lower() in ("1", "true", "on", "yes")
+                data = DISPLAY_CONTROLLER.set_gyro_enabled(enabled)
+            else:
+                data = {"ok": True, "gyroEnabled": DISPLAY_CONTROLLER.get_state()["gyroEnabled"]}
+            self._send_json(200, json.dumps(data).encode("utf-8"))
+            return
+        if parsed.path.startswith("/vision/"):
+            self._handle_vision(parsed)
+            return
+        if parsed.path == "/webcam-stream":
+            self._serve_webcam_stream()
+            return
+        if parsed.path.startswith("/capturas/"):
+            self._serve_capture(parsed.path[len("/capturas/"):])
             return
         if parsed.path.startswith("/serial/"):
             self._handle_serial(parsed)
@@ -496,12 +609,119 @@ class ProyectoRVHandler(SimpleHTTPRequestHandler):
         if requested:
             try:
                 data = DISPLAY_CONTROLLER.set_target(requested)
+                data["vision"] = VISION_DETECTOR.get_state()
                 self._send_json(200, json.dumps(data).encode("utf-8"))
             except ValueError as exc:
                 self._send_json(400, json.dumps({"ok": False, "error": str(exc)}).encode("utf-8"))
             return
         data = DISPLAY_CONTROLLER.get_state()
+        data["vision"] = VISION_DETECTOR.get_state()
         self._send_json(200, json.dumps(data).encode("utf-8"))
+
+    def _handle_vision(self, parsed):
+        qs = parse_qs(parsed.query, keep_blank_values=True)
+        action = parsed.path[len("/vision/"):]
+
+        def parse_bool(key: str) -> bool | None:
+            if key not in qs:
+                return None
+            return qs[key][0].strip().lower() in ("1", "true", "on", "yes")
+
+        if action == "config":
+            enabled = parse_bool("enabled")
+            sound = parse_bool("sound")
+            source = qs["source"][0].strip().lower() if "source" in qs else None
+            rotation = None
+            if "rotation" in qs:
+                try:
+                    rotation = int(qs["rotation"][0])
+                except ValueError:
+                    rotation = None
+            confirm = None
+            if "confirm" in qs:
+                try:
+                    confirm = int(qs["confirm"][0])
+                except ValueError:
+                    confirm = None
+            cooldown = None
+            if "cooldown" in qs:
+                try:
+                    cooldown = float(qs["cooldown"][0])
+                except ValueError:
+                    cooldown = None
+
+            state = VISION_DETECTOR.configure(
+                enabled=enabled,
+                source=source,
+                rotation=rotation,
+                sound=sound,
+                confirm_frames=confirm,
+                cooldown_sec=cooldown,
+            )
+            self._send_json(200, json.dumps({"ok": True, "vision": state}).encode("utf-8"))
+            return
+
+        if action == "simulate":
+            alert = VISION_DETECTOR.trigger_simulated_alert()
+            payload = {"ok": True, "alert": alert, "vision": VISION_DETECTOR.get_state()}
+            self._send_json(200, json.dumps(payload).encode("utf-8"))
+            return
+
+        if action == "state":
+            self._send_json(200, json.dumps(VISION_DETECTOR.get_state()).encode("utf-8"))
+            return
+
+        self._send_json(404, b'{"error":"Vision endpoint not found"}')
+
+    def _serve_capture(self, filename: str):
+        if not CAPTURE_NAME_RE.match(filename):
+            self._send_json(403, b'{"error":"Invalid capture filename"}')
+            return
+        filepath = (vision_detector.CAPTURES_DIR / filename).resolve()
+        if filepath.parent != vision_detector.CAPTURES_DIR.resolve() or not filepath.is_file():
+            self._send_json(404, b'{"error":"Capture not found"}')
+            return
+        body = filepath.read_bytes()
+        self.send_response(200)
+        self.send_header("Content-Type", "image/jpeg")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _serve_webcam_stream(self):
+        if not vision_detector.HAS_VISION_DEPS:
+            self._send_json(503, b'{"error":"OpenCV/MediaPipe no instalados"}')
+            return
+        boundary = b"proyecto_rv_webcam_boundary"
+        VISION_DETECTOR.webcam.add_stream_client()
+        try:
+            self.send_response(200)
+            self.send_header(
+                "Content-Type",
+                "multipart/x-mixed-replace;boundary=" + boundary.decode(),
+            )
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            last_id = 0
+            while True:
+                jpeg, last_id = VISION_DETECTOR.webcam.wait_next_jpeg(last_id, timeout=2.0)
+                if jpeg is None:
+                    if VISION_DETECTOR.webcam.get_error():
+                        break
+                    continue
+                part = (
+                    b"\r\n--" + boundary + b"\r\n"
+                    + b"Content-Type: image/jpeg\r\n"
+                    + f"Content-Length: {len(jpeg)}\r\n\r\n".encode("ascii")
+                    + jpeg
+                )
+                self.wfile.write(part)
+                self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+            pass
+        finally:
+            VISION_DETECTOR.webcam.remove_stream_client()
 
     def _handle_serial(self, parsed):
         qs = parse_qs(parsed.query, keep_blank_values=True)
@@ -564,6 +784,8 @@ class ProyectoRVHandler(SimpleHTTPRequestHandler):
         return ip, urlencode(forwarded)
 
     def _proxy_api(self, parsed):
+        qs_raw = parse_qs(parsed.query, keep_blank_values=True)
+        POSE_TRACKER.update_from_query(qs_raw)
         ip, query_str = self._extract_ip_and_query(parsed)
         subpath = parsed.path[len("/esp-api"):] or "/action"
         if not subpath.startswith("/"):
@@ -575,6 +797,7 @@ class ProyectoRVHandler(SimpleHTTPRequestHandler):
         try:
             with DIRECT_OPENER.open(target, timeout=3) as resp:
                 body = resp.read()
+                POSE_TRACKER.update_from_json(body)
                 ctype = resp.headers.get("Content-Type", "application/json")
                 self.send_response(resp.status)
                 self.send_header("Content-Type", ctype)
@@ -617,6 +840,7 @@ class ProyectoRVHandler(SimpleHTTPRequestHandler):
                 chunk = resp.read1(4096)
                 if not chunk:
                     break
+                VISION_DETECTOR.feed_esp32_chunk(chunk)
                 self.wfile.write(chunk)
                 self.wfile.flush()
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
@@ -646,13 +870,13 @@ class ProyectoRVHandler(SimpleHTTPRequestHandler):
 
 if __name__ == "__main__":
     host = "0.0.0.0"
-    lan_ip = get_lan_ip()
+    esp_ip = get_esp_network_ip()
 
     http_server = ThreadingHTTPServer((host, PORT), ProyectoRVHandler)
     http_server.daemon_threads = True
 
     https_server = None
-    cert_pair = ensure_https_cert(lan_ip)
+    cert_pair = ensure_https_cert(esp_ip)
     if cert_pair is not None:
         cert_path, key_path = cert_pair
         ssl_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -662,17 +886,19 @@ if __name__ == "__main__":
         https_server.socket = ssl_ctx.wrap_socket(https_server.socket, server_side=True)
         threading.Thread(target=https_server.serve_forever, daemon=True).start()
 
+    mobile_ip = esp_ip or DEFAULT_MOBILE_HOST
     print(f"Proyecto-RV PC (Maestro):   http://localhost:{PORT}")
-    if lan_ip and lan_ip != "127.0.0.1":
-        print(f"Acceso celular HTTP:        http://{lan_ip}:{PORT}")
-        if https_server is not None:
-            print(f"Acceso celular HTTPS (VR):  https://{lan_ip}:{HTTPS_PORT}")
-    elif https_server is not None:
-        print(f"Acceso HTTPS local (VR):    https://localhost:{HTTPS_PORT}")
+    print(f"Acceso celular HTTP:        http://{mobile_ip}:{PORT}")
+    if https_server is not None:
+        print(f"Acceso celular HTTPS (VR):  https://{mobile_ip}:{HTTPS_PORT}")
+    if esp_ip is None:
+        print('Aviso: PC aun no conectada al Wi-Fi "Proyecto-RV" (192.168.4.x).')
+        print('       Al conectarte a "Proyecto-RV", usa la URL 192.168.4.2 de arriba (sin reiniciar).')
     print("Presiona Ctrl+C para detener.")
     try:
         http_server.serve_forever()
     except KeyboardInterrupt:
+        VISION_DETECTOR.stop()
         SERIAL_MANAGER.disconnect()
         if https_server is not None:
             https_server.shutdown()

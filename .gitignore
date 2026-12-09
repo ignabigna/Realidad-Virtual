@@ -33,6 +33,10 @@ web/certs/
 *.crt
 *.pem
 
+# MediaPipe local models & detection snapshots
+web/models/
+web/capturas/
+
 # OS & temporary files
 .DS_Store
 Thumbs.db

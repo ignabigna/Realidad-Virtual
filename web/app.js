@@ -50,6 +50,7 @@ const state = {
   lastSentTilt: 90,
   lastSentLight: 0,
   gyroEnabled: false,
+  gyroPermitted: false,
   refAzimuth: null,
   refPitch: null,
   filteredPan: 90,
@@ -71,6 +72,21 @@ const state = {
   serialSeq: 0,
   serialPollTimer: null,
   serialBuffer: [],
+  vision: {
+    available: false,
+    enabled: false,
+    source: "esp32",
+    sound: true,
+    streak: 0,
+    confirmFrames: 4,
+    status: "Inactiva",
+    error: null,
+    liveBoxes: [],
+    lastAlert: null,
+  },
+  lastSeenAlertId: 0,
+  visionAlertText: "",
+  visionAlertUntil: 0,
 };
 
 const el = {
@@ -116,6 +132,18 @@ const el = {
   serialResetBtn: document.getElementById("serialResetBtn"),
   serialClearBtn: document.getElementById("serialClearBtn"),
   serialConsole: document.getElementById("serialConsole"),
+  visionCard: document.getElementById("visionCard"),
+  visionBadge: document.getElementById("visionBadge"),
+  visionToggleBtn: document.getElementById("visionToggleBtn"),
+  visionSourceSelect: document.getElementById("visionSourceSelect"),
+  visionSoundBtn: document.getElementById("visionSoundBtn"),
+  visionNotifyBtn: document.getElementById("visionNotifyBtn"),
+  visionTestBtn: document.getElementById("visionTestBtn"),
+  visionStatusText: document.getElementById("visionStatusText"),
+  visionCaptureBox: document.getElementById("visionCaptureBox"),
+  visionCaptureLink: document.getElementById("visionCaptureLink"),
+  visionCaptureImg: document.getElementById("visionCaptureImg"),
+  visionCaptureMeta: document.getElementById("visionCaptureMeta"),
 };
 
 const ctx = el.viewerCanvas.getContext("2d");
@@ -146,6 +174,7 @@ function requestRender() {
 function isVideoAllowedHere() {
   if (state.demoMode) return true;
   if (!state.useProxy) return true;
+  if (state.vision.source === "webcam") return true;
   return state.isMasterPc ? state.displayTarget === "pc" : state.displayTarget === "mobile";
 }
 
@@ -193,10 +222,18 @@ function updateUI() {
     }
   } else if (state.connected) {
     el.statusDot.classList.add("ok");
-    el.statusText.textContent = `Conectado a ${state.ip}${state.useProxy ? " (via proxy)" : ""}`;
-    el.hudMode.textContent = state.vrMode ? "EN VIVO · VR" : "EN VIVO";
+    if (state.vision.source === "webcam" && state.useProxy) {
+      el.statusText.textContent = "Conectado a Webcam PC (modo pruebas IA)";
+      el.hudMode.textContent = state.vrMode ? "WEBCAM · VR" : "WEBCAM";
+    } else {
+      el.statusText.textContent = `Conectado a ${state.ip}${state.useProxy ? " (via proxy)" : ""}`;
+      el.hudMode.textContent = state.vrMode ? "EN VIVO · VR" : "EN VIVO";
+    }
   } else {
-    el.statusText.textContent = `Sin conexión con ${state.ip} — conectate al Wi-Fi "Proyecto-RV" (o "tesina")`;
+    el.statusText.textContent =
+      state.vision.source === "webcam" && state.useProxy
+        ? "Conectando con Webcam PC..."
+        : `Sin conexión con ${state.ip} — conectate al Wi-Fi "Proyecto-RV" (o "tesina")`;
     el.hudMode.textContent = "SIN SEÑAL";
   }
 
@@ -205,7 +242,73 @@ function updateUI() {
   el.gyroToggleBtn.setAttribute("aria-pressed", String(state.gyroEnabled));
   el.vrGyroBtn.textContent = state.gyroEnabled ? "Desactivar Giro" : "Activar Giroscopio";
 
+  updateVisionUI();
   requestRender();
+}
+
+function updateVisionUI() {
+  const v = state.vision;
+  const alertHot = performance.now() < state.visionAlertUntil;
+
+  el.visionBadge.classList.remove("ok", "warn", "alert");
+  if (alertHot) {
+    el.visionBadge.textContent = "¡ALERTA!";
+    el.visionBadge.classList.add("alert");
+  } else if (v.enabled) {
+    el.visionBadge.textContent = v.streak > 0 ? `Mano ${v.streak}/${v.confirmFrames}` : "Activa";
+    el.visionBadge.classList.add(v.streak > 0 ? "warn" : "ok");
+  } else {
+    el.visionBadge.textContent = "Inactiva";
+  }
+
+  el.visionToggleBtn.textContent = v.enabled ? "Detener IA" : "Activar IA";
+  el.visionToggleBtn.classList.toggle("btn-danger", v.enabled);
+  el.visionToggleBtn.classList.toggle("btn-primary", !v.enabled);
+  el.visionToggleBtn.disabled = !state.useProxy;
+
+  el.visionSourceSelect.value = v.source;
+  el.visionSourceSelect.disabled = !state.useProxy;
+
+  el.visionSoundBtn.textContent = v.sound ? "Sonido: ON" : "Sonido: OFF";
+  el.visionSoundBtn.setAttribute("aria-pressed", String(v.sound));
+  el.visionSoundBtn.disabled = !state.useProxy;
+  el.visionTestBtn.disabled = !state.useProxy;
+
+  if ("Notification" in window) {
+    const perm = Notification.permission;
+    el.visionNotifyBtn.textContent =
+      perm === "granted" ? "Notif: ON" : perm === "denied" ? "Notif: Bloq" : "Notif. PC";
+    el.visionNotifyBtn.setAttribute("aria-pressed", String(perm === "granted"));
+  } else {
+    el.visionNotifyBtn.disabled = true;
+    el.visionNotifyBtn.textContent = "Sin Notif.";
+  }
+
+  if (!state.useProxy) {
+    el.visionStatusText.textContent =
+      window.location.protocol === "file:"
+        ? "Abrí http://localhost:8080 en Chrome (no index.html directo) con python serve.py corriendo."
+        : "No responde serve.py en este origen. Ejecutá python serve.py y abrí http://localhost:8080.";
+  } else if (v.error) {
+    el.visionStatusText.textContent = v.error;
+  } else {
+    el.visionStatusText.textContent = `${v.status} · MediaPipe Hands (${v.confirmFrames} frames).`;
+  }
+
+  if (v.lastAlert) {
+    el.visionCaptureBox.hidden = false;
+    const imgUrl = `${v.lastAlert.captureUrl}?id=${v.lastAlert.id}`;
+    if (el.visionCaptureImg.dataset.alertId !== String(v.lastAlert.id)) {
+      el.visionCaptureImg.dataset.alertId = String(v.lastAlert.id);
+      el.visionCaptureImg.src = imgUrl;
+      el.visionCaptureLink.href = imgUrl;
+    }
+    el.visionCaptureMeta.textContent =
+      `Última: ${v.lastAlert.dateTime} · Pan ${v.lastAlert.pan}° · Tilt ${v.lastAlert.tilt}° · ` +
+      `${Math.round(v.lastAlert.confidence * 100)}% (${v.lastAlert.source.toUpperCase()})`;
+  } else {
+    el.visionCaptureBox.hidden = true;
+  }
 }
 
 async function detectLocalProxy() {
@@ -272,6 +375,10 @@ function startStream(delayMs = 0) {
   updateUI();
   const launch = () => {
     if (state.demoMode || !isVideoAllowedHere()) return;
+    if (state.useProxy && state.vision.source === "webcam") {
+      el.mjpegSource.src = `/webcam-stream?t=${Date.now()}`;
+      return;
+    }
     const extra = state.useProxy
       ? `client=${getClientRole()}&t=${Date.now()}`
       : `t=${Date.now()}`;
@@ -285,6 +392,93 @@ function startStream(delayMs = 0) {
   }
 }
 
+function applyVisionState(v, initial = false) {
+  if (!v) return;
+  const prevSource = state.vision.source;
+  const wasAllowed = isVideoAllowedHere();
+
+  state.vision = {
+    ...state.vision,
+    available: Boolean(v.available),
+    enabled: Boolean(v.enabled),
+    source: v.source === "webcam" ? "webcam" : "esp32",
+    sound: v.sound !== false,
+    streak: Number(v.streak || 0),
+    confirmFrames: Number(v.confirmFrames || 4),
+    status: v.status || "Inactiva",
+    error: v.error || null,
+    liveBoxes: Array.isArray(v.liveBoxes) ? v.liveBoxes : [],
+    lastAlert: v.lastAlert || null,
+  };
+
+  if (v.lastAlert && typeof v.lastAlert.id === "number") {
+    if (initial) {
+      state.lastSeenAlertId = v.lastAlert.id;
+    } else if (v.lastAlert.id > state.lastSeenAlertId) {
+      state.lastSeenAlertId = v.lastAlert.id;
+      const a = v.lastAlert;
+      state.visionAlertText = `⚠ ¡MANO DETECTADA! · Pan ${a.pan}° · Tilt ${a.tilt}°`;
+      state.visionAlertUntil = performance.now() + 4500;
+      if (state.isMasterPc && "Notification" in window && Notification.permission === "granted") {
+        try {
+          new Notification("Proyecto-RV — ¡Mano levantada detectada!", {
+            body: `Hora: ${a.ts} · Pan ${a.pan}° / Tilt ${a.tilt}° · Confianza ${Math.round(a.confidence * 100)}%`,
+            tag: "proyecto-rv-alerta",
+          });
+        } catch (_) {
+          // Ignorar fallo de notificacion
+        }
+      }
+    }
+  }
+
+  if (!initial) {
+    const nowAllowed = isVideoAllowedHere();
+    if (prevSource !== state.vision.source || wasAllowed !== nowAllowed) {
+      startStream(0);
+    } else {
+      updateUI();
+    }
+  }
+}
+
+async function sendVisionConfig(params) {
+  if (!state.useProxy) return;
+  const qs = new URLSearchParams(params).toString();
+  try {
+    const res = await fetch(`/vision/config?${qs}`, { cache: "no-store" });
+    if (!res.ok) return;
+    const data = await res.json();
+    if (data.vision) applyVisionState(data.vision, false);
+  } catch (_) {
+    // Servidor local no disponible
+  }
+}
+
+async function simulateVisionAlert() {
+  if (!state.useProxy) return;
+  try {
+    const res = await fetch("/vision/simulate", { cache: "no-store" });
+    if (!res.ok) return;
+    const data = await res.json();
+    if (data.vision) applyVisionState(data.vision, false);
+  } catch (_) {
+    // Servidor local no disponible
+  }
+}
+
+async function requestDesktopNotifications() {
+  if (!("Notification" in window)) return;
+  if (Notification.permission === "default") {
+    try {
+      await Notification.requestPermission();
+    } catch (_) {
+      // Ignorar
+    }
+  }
+  updateVisionUI();
+}
+
 async function pollDisplayMode(initial = false) {
   if (!state.useProxy) return;
   try {
@@ -295,6 +489,10 @@ async function pollDisplayMode(initial = false) {
     if (initial) {
       if (data.target) state.displayTarget = data.target;
       if (typeof data.calibrateSeq === "number") state.lastCalibrateSeq = data.calibrateSeq;
+      if (typeof data.gyroEnabled === "boolean" && state.isMasterPc) {
+        state.gyroEnabled = data.gyroEnabled;
+      }
+      if (data.vision) applyVisionState(data.vision, true);
       return;
     }
 
@@ -319,6 +517,14 @@ async function pollDisplayMode(initial = false) {
         calibrateGyro(true);
         showVrToast("0° VR FIJADO (DESDE PC)", 2200);
       }
+    }
+
+    if (typeof data.gyroEnabled === "boolean" && data.gyroEnabled !== state.gyroEnabled) {
+      applyGyroState(data.gyroEnabled, true);
+    }
+
+    if (data.vision) {
+      applyVisionState(data.vision, false);
     }
   } catch (_) {
     // Ignorar error transitorio
@@ -364,7 +570,9 @@ el.mjpegSource.addEventListener("load", () => {
   if (!state.demoMode && isVideoAllowedHere()) {
     state.connected = true;
     updateUI();
-    fetchInitialStatus();
+    if (state.vision.source !== "webcam") {
+      fetchInitialStatus();
+    }
   }
 });
 
@@ -655,11 +863,12 @@ function handleDeviceOrientation(event) {
   }
 
   // Girar cabeza a la derecha => azimuth aumenta => pan disminuye (servo right)
+  // Agachar cabeza => pitch disminuye => tilt invertido para bajar la camara
   const yawDelta = normalizeAngleDelta(azimuthDeg - state.refAzimuth);
   const pitchDelta = pitchDeg - state.refPitch;
 
   const targetPan = clamp(90 - yawDelta, 0, 180);
-  const targetTilt = clamp(90 + pitchDelta * CONFIG.tiltSensitivity, 0, 180);
+  const targetTilt = clamp(90 - pitchDelta * CONFIG.tiltSensitivity, 0, 180);
 
   state.filteredPan = CONFIG.gyroAlpha * targetPan + (1 - CONFIG.gyroAlpha) * state.filteredPan;
   state.filteredTilt = CONFIG.gyroAlpha * targetTilt + (1 - CONFIG.gyroAlpha) * state.filteredTilt;
@@ -672,12 +881,69 @@ function handleDeviceOrientation(event) {
   }
 }
 
-async function toggleGyro() {
-  if (state.gyroEnabled) {
+async function syncGyroToServer(enabled) {
+  if (!state.useProxy) return;
+  try {
+    await fetch(`/vr/gyro?enabled=${enabled ? "1" : "0"}`, { cache: "no-store" });
+  } catch (_) {
+    // Ignorar error transitorio
+  }
+}
+
+function applyGyroState(enabled, fromRemote = false) {
+  if (state.isMasterPc && state.useProxy) {
+    state.gyroEnabled = Boolean(enabled);
+    el.gyroStatus.textContent = state.gyroEnabled
+      ? "Giroscopio del celular ACTIVO (sincronizado con esta PC)."
+      : "Giroscopio desactivado (control manual desde PC).";
+    updateUI();
+    return;
+  }
+
+  if (!enabled) {
     state.gyroEnabled = false;
     window.removeEventListener("deviceorientation", handleDeviceOrientation);
-    el.gyroStatus.textContent = "Giroscopio desactivado.";
+    el.gyroStatus.textContent = fromRemote
+      ? "Giroscopio desactivado desde la PC."
+      : "Giroscopio desactivado.";
+    if (fromRemote) showVrToast("GIROSCOPIO DESACTIVADO (PC)", 2000);
     updateUI();
+    return;
+  }
+
+  // En iOS la primera activacion requiere permiso por toque directo en el iPhone
+  if (
+    fromRemote &&
+    typeof DeviceOrientationEvent !== "undefined" &&
+    typeof DeviceOrientationEvent.requestPermission === "function" &&
+    !state.gyroPermitted
+  ) {
+    el.gyroStatus.textContent = "Tocá 'Activar Giroscopio' una vez en el iPhone para dar permiso a iOS.";
+    showVrToast("TOCÁ ACTIVAR GIRO EN EL IPHONE", 2500);
+    syncGyroToServer(false);
+    updateUI();
+    return;
+  }
+
+  state.gyroEnabled = true;
+  calibrateGyro(true);
+  window.addEventListener("deviceorientation", handleDeviceOrientation);
+  if (fromRemote) showVrToast("GIROSCOPIO ACTIVO (PC)", 2000);
+  updateUI();
+}
+
+async function toggleGyro() {
+  // Desde la PC maestra el boton activa o desactiva el giroscopio del celular
+  if (state.isMasterPc && state.useProxy) {
+    const next = !state.gyroEnabled;
+    applyGyroState(next, false);
+    await syncGyroToServer(next);
+    return;
+  }
+
+  if (state.gyroEnabled) {
+    applyGyroState(false, false);
+    await syncGyroToServer(false);
     return;
   }
 
@@ -699,10 +965,9 @@ async function toggleGyro() {
         return;
       }
     }
-    state.gyroEnabled = true;
-    calibrateGyro();
-    window.addEventListener("deviceorientation", handleDeviceOrientation);
-    updateUI();
+    state.gyroPermitted = true;
+    applyGyroState(true, false);
+    await syncGyroToServer(true);
   } catch (err) {
     el.gyroStatus.textContent = `No se pudo activar el giroscopio: ${err.message}`;
   }
@@ -772,7 +1037,7 @@ function drawStreamFit(targetCtx, img, x, y, w, h) {
   targetCtx.fillStyle = "#000";
   targetCtx.fillRect(x, y, w, h);
 
-  const rot = state.rotationDeg;
+  const rot = state.vision.source === "webcam" ? 0 : state.rotationDeg;
   const swapped = rot === 90 || rot === 270;
   const effW = swapped ? img.naturalHeight : img.naturalWidth;
   const effH = swapped ? img.naturalWidth : img.naturalHeight;
@@ -787,6 +1052,7 @@ function drawStreamFit(targetCtx, img, x, y, w, h) {
     fitW = h * imgRatio;
   }
 
+  targetCtx.save();
   targetCtx.translate(x + w / 2, y + h / 2);
   if (rot !== 0) {
     targetCtx.rotate((rot * Math.PI) / 180);
@@ -794,6 +1060,30 @@ function drawStreamFit(targetCtx, img, x, y, w, h) {
   const drawW = swapped ? fitH : fitW;
   const drawH = swapped ? fitW : fitH;
   targetCtx.drawImage(img, -drawW / 2, -drawH / 2, drawW, drawH);
+  targetCtx.restore();
+
+  // Dibujar recuadros de manos detectadas alineados al area visible de la imagen
+  if (state.vision.enabled && state.vision.liveBoxes.length > 0) {
+    const imgLeft = x + (w - fitW) / 2;
+    const imgTop = y + (h - fitH) / 2;
+    for (const box of state.vision.liveBoxes) {
+      const bx = imgLeft + box.x * fitW;
+      const by = imgTop + box.y * fitH;
+      const bw = box.w * fitW;
+      const bh = box.h * fitH;
+      targetCtx.strokeStyle = box.raised ? "#22c55e" : "#f59e0b";
+      targetCtx.lineWidth = box.raised ? 3 : 2;
+      targetCtx.strokeRect(bx, by, bw, bh);
+
+      const lbl = box.raised
+        ? `MANO ↑ ${Math.round((box.confidence || 0) * 100)}%`
+        : `Mano (${box.fingers || 0}d)`;
+      targetCtx.font = "700 11px ui-monospace, SFMono-Regular, Consolas, monospace";
+      targetCtx.fillStyle = box.raised ? "#22c55e" : "#fde68a";
+      targetCtx.fillText(lbl, bx + 2, Math.max(imgTop + 14, by - 5));
+    }
+  }
+
   targetCtx.restore();
 }
 
@@ -911,6 +1201,39 @@ function drawSecurityClock(targetCtx, x, y, w, h, hasLiveFrame) {
     targetCtx.fillStyle = "#041b12";
     targetCtx.textAlign = "center";
     targetCtx.fillText(state.vrToastText, x + w / 2, tBoxY + tBoxH / 2 + 0.5);
+    targetCtx.textAlign = "start";
+  }
+
+  // Banner de ALERTA DE RESCATE (visible en pantalla normal y en ambos ojos del Modo VR)
+  if (state.visionAlertText && performance.now() < state.visionAlertUntil) {
+    const alertFont = compact
+      ? "700 12px system-ui, sans-serif"
+      : "700 15px system-ui, sans-serif";
+    targetCtx.font = alertFont;
+    const alertLabel = compact ? "⚠ ¡MANO DETECTADA!" : state.visionAlertText;
+    const aw = targetCtx.measureText(alertLabel).width;
+    const aPadX = 14;
+    const aBoxW = Math.min(w - 16, aw + aPadX * 2);
+    const aBoxH = compact ? 30 : 36;
+    const aBoxX = x + (w - aBoxW) / 2;
+    const aBoxY = y + h * 0.12;
+    const pulse = Math.floor(performance.now() / 350) % 2 === 0;
+
+    targetCtx.fillStyle = pulse ? "rgba(220, 38, 38, 0.92)" : "rgba(185, 28, 28, 0.85)";
+    targetCtx.strokeStyle = "#fef08a";
+    targetCtx.lineWidth = 2;
+    targetCtx.beginPath();
+    if (typeof targetCtx.roundRect === "function") {
+      targetCtx.roundRect(aBoxX, aBoxY, aBoxW, aBoxH, 8);
+    } else {
+      targetCtx.rect(aBoxX, aBoxY, aBoxW, aBoxH);
+    }
+    targetCtx.fill();
+    targetCtx.stroke();
+
+    targetCtx.fillStyle = "#ffffff";
+    targetCtx.textAlign = "center";
+    targetCtx.fillText(alertLabel, x + w / 2, aBoxY + aBoxH / 2 + 0.5);
     targetCtx.textAlign = "start";
   }
 
@@ -1152,10 +1475,31 @@ el.connectBtn.addEventListener("click", connectToIp);
 el.rotateBtn.addEventListener("click", () => {
   state.rotationDeg = (state.rotationDeg + 90) % 360;
   localStorage.setItem("proyecto_rv_rotation", String(state.rotationDeg));
+  if (state.useProxy) {
+    sendVisionConfig({ rotation: String(state.rotationDeg) });
+  }
   updateUI();
 });
 el.mobileModeBtn.addEventListener("click", toggleMobileMode);
 el.remoteCalibrateBtn.addEventListener("click", triggerRemoteCalibrate);
+el.visionToggleBtn.addEventListener("click", () => {
+  sendVisionConfig({
+    enabled: state.vision.enabled ? "0" : "1",
+    rotation: String(state.rotationDeg),
+  });
+});
+el.visionSourceSelect.addEventListener("change", (e) => {
+  state.demoMode = false;
+  sendVisionConfig({
+    source: e.target.value,
+    rotation: String(state.rotationDeg),
+  });
+});
+el.visionSoundBtn.addEventListener("click", () => {
+  sendVisionConfig({ sound: state.vision.sound ? "0" : "1" });
+});
+el.visionNotifyBtn.addEventListener("click", requestDesktopNotifications);
+el.visionTestBtn.addEventListener("click", simulateVisionAlert);
 el.ipInput.addEventListener("keydown", (e) => {
   if (e.key === "Enter") connectToIp();
 });
@@ -1224,7 +1568,13 @@ el.viewerStage.addEventListener("pointercancel", () => {
 
 // Atajos de teclado (con limitacion de repeticion a 10 Hz)
 window.addEventListener("keydown", (e) => {
-  if (document.activeElement === el.ipInput || document.activeElement === el.serialPortSelect) return;
+  if (
+    document.activeElement === el.ipInput ||
+    document.activeElement === el.serialPortSelect ||
+    document.activeElement === el.visionSourceSelect
+  ) {
+    return;
+  }
   const key = e.key.toLowerCase();
   const dirMap = {
     w: "up",
@@ -1261,17 +1611,39 @@ if (typeof ResizeObserver === "function") {
 }
 
 /* ========= Inicializacion ========= */
-(async function init() {
-  el.ipInput.value = state.ip;
-  state.useProxy = await detectLocalProxy();
-  if (state.useProxy) {
-    await pollDisplayMode(true);
-    state.displayPollTimer = setInterval(() => pollDisplayMode(false), CONFIG.displayPollMs);
-    refreshSerialPorts();
+async function attachLocalProxy() {
+  state.useProxy = true;
+  await pollDisplayMode(true);
+  if (state.isMasterPc) {
+    sendVisionConfig({ rotation: String(state.rotationDeg) });
   }
+  clearInterval(state.displayPollTimer);
+  state.displayPollTimer = setInterval(() => pollDisplayMode(false), CONFIG.displayPollMs);
+  refreshSerialPorts();
   updateUI();
   updateSerialUI();
   startStream(0);
+}
+
+(async function init() {
+  el.ipInput.value = state.ip;
+  const proxyReady = await detectLocalProxy();
+  if (proxyReady) {
+    await attachLocalProxy();
+  } else {
+    updateUI();
+    updateSerialUI();
+    startStream(0);
+    // Si se abrio por HTTP antes de que termine de arrancar serve.py, reintenta automaticamente
+    if (window.location.protocol.startsWith("http")) {
+      const retryTimer = setInterval(async () => {
+        if (await detectLocalProxy()) {
+          clearInterval(retryTimer);
+          await attachLocalProxy();
+        }
+      }, 2000);
+    }
+  }
 
   // Mantiene actualizado el reloj estilo CCTV cada segundo cuando no hay stream continuo
   setInterval(() => {

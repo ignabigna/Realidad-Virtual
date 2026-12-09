@@ -104,6 +104,32 @@
           </div>
         </section>
 
+        <section class="control-group vision-group" id="visionCard">
+          <div class="serial-header">
+            <h2>Detección Sismo (IA)</h2>
+            <span class="serial-badge" id="visionBadge">Inactiva</span>
+          </div>
+          <div class="vision-row">
+            <button id="visionToggleBtn" class="btn btn-primary btn-sm" type="button">Activar IA</button>
+            <select id="visionSourceSelect" class="serial-select" aria-label="Fuente de video IA">
+              <option value="esp32">Fuente: ESP32-CAM</option>
+              <option value="webcam">Fuente: Webcam PC</option>
+            </select>
+          </div>
+          <div class="vision-actions">
+            <button id="visionSoundBtn" class="btn btn-secondary btn-sm" type="button" aria-pressed="true">Sonido: ON</button>
+            <button id="visionNotifyBtn" class="btn btn-secondary btn-sm" type="button">Notif. PC</button>
+            <button id="visionTestBtn" class="btn btn-secondary btn-sm" type="button" title="Simula una detección completa (sonido, captura, terminal y alerta VR)">Probar</button>
+          </div>
+          <p class="gyro-note" id="visionStatusText">MediaPipe Hands · 4 frames seguidos · cooldown 5s.</p>
+          <div class="vision-capture" id="visionCaptureBox" hidden>
+            <a id="visionCaptureLink" href="#" target="_blank" rel="noopener">
+              <img id="visionCaptureImg" alt="Última detección guardada" />
+            </a>
+            <div class="vision-capture-meta" id="visionCaptureMeta"></div>
+          </div>
+        </section>
+
         <section class="control-group">
           <h2>Modo VR y Giroscopio (Móvil)</h2>
           <div class="vr-panel-actions">
