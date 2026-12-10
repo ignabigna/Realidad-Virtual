@@ -38,6 +38,6 @@ Proyecto-RV/
    - Alimentación servos → Fuente externa **5V / 2A** con **GND común** al ESP32-CAM
 4. Flasheá la placa, conectate al Wi-Fi **`Proyecto-RV`** (clave **`12345678`**) y abrí `http://localhost:8080` (o directo `http://192.168.4.1/`).
 
-## Notas para usar el giroscopio en el celular (Redmi Note 9 / Chrome)
-- El **Modo VR** incluye vista lado a lado para visores tipo Google Cardboard.
+## Notas para usar el giroscopio en el celular (Android / Iphone/ Chrome)
+- El **Modo VR** incluye vista lado a lado para visores tipo Cardboard.
 - Si abrís la web en Chrome desde el celular conectándote a la PC (`http://<IP-de-tu-PC>:8080`) o directo al ESP32 (`http://192.168.4.1/`), Chrome móvil bloquea el giroscopio (`DeviceOrientationEvent`) en orígenes HTTP sin HTTPS. Para habilitarlo en pruebas podés activar `chrome://flags/#unsafely-treat-insecure-origin-as-secure` en el teléfono o servir el proxy por HTTPS local.
