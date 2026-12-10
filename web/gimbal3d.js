@@ -274,11 +274,11 @@
       this.displayTilt = 90;
       this.displayLight = 0;
 
-      // Vista 3/4 fronto-lateral por defecto: muestra lente + LED flash + cono sobre radar polar
+      // Vista trasera-elevada por defecto: mira desde detrás del gimbal hacia el frente (90°)
       this.defaultView = {
-        yaw: 0.68,
-        pitch: 0.44,
-        dist: 4.4,
+        yaw: Math.PI,
+        pitch: 0.62,
+        dist: 4.5,
       };
       this.orbitYaw = this.defaultView.yaw;
       this.orbitPitch = this.defaultView.pitch;

@@ -17,7 +17,7 @@ const CONFIG = {
   gyroDeadbandDeg: 3, // Zona muerta
   tiltSensitivity: 1.5,
   reconnectDelayMs: 3000,
-  displayPollMs: 500,
+  displayPollMs: 250,
 };
 
 const state = {
@@ -199,7 +199,19 @@ const demoWorld =
       })
     : null;
 
-function setDemoScenario(id) {
+async function syncDemoToServer(enabled, scenario = null) {
+  if (!state.useProxy) return;
+  const params = new URLSearchParams();
+  if (typeof enabled === "boolean") params.set("enabled", enabled ? "1" : "0");
+  if (scenario === 1 || scenario === 2) params.set("scenario", String(scenario));
+  try {
+    await fetch(`/demo/state?${params.toString()}`, { cache: "no-store" });
+  } catch (_) {
+    // Ignorar error transitorio
+  }
+}
+
+function setDemoScenario(id, fromRemote = false) {
   if (!demoWorld) return;
   if (!demoWorld.setScenario(id)) return;
   const sc = demoWorld.getScenario();
@@ -209,6 +221,12 @@ function setDemoScenario(id) {
   state.tilt = CONFIG.centerTilt;
   state.lastSentPan = CONFIG.centerPan;
   state.lastSentTilt = CONFIG.centerTilt;
+  if (!fromRemote) {
+    state.localPoseLockUntil = performance.now() + 900;
+    state.forcePoseSync = true;
+    syncDemoToServer(state.demoMode, sc.id);
+    scheduleServoSync();
+  }
   showVrToast(`ESCENARIO ${sc.id}: ${sc.name.toUpperCase()}`, 1800);
   updateUI();
 }
@@ -317,7 +335,7 @@ function updateUI() {
     el.statusText.textContent =
       state.vision.source === "webcam" && state.useProxy
         ? "Conectando con Webcam PC..."
-        : `Sin conexión con ${state.ip} — conectate al Wi-Fi "Proyecto-RV" (o "tesina")`;
+        : `Sin conexión con ${state.ip} — conectate al Wi-Fi "Proyecto-RV"`;
     el.hudMode.textContent = "SIN SEÑAL";
   }
 
@@ -479,7 +497,7 @@ async function fetchInitialStatus() {
       return;
     }
   } catch (_) {
-    // Firmware anterior (tesina) sin /status: usamos pasos relativos go=up/down/left/right
+    // Firmware anterior sin /status: usamos pasos relativos go=up/down/left/right
   }
   state.supportsAbsoluteAngles = false;
 }
@@ -618,7 +636,7 @@ async function requestDesktopNotifications() {
 }
 
 function applyRemotePose(pose) {
-  if (!pose || state.demoMode) return;
+  if (!pose) return;
   let changed = false;
   if (typeof pose.pan === "number") {
     const nextPan = clamp(pose.pan, 0, 180);
@@ -655,7 +673,13 @@ async function pollDisplayMode(initial = false) {
       if (typeof data.gyroEnabled === "boolean" && state.isMasterPc) {
         state.gyroEnabled = data.gyroEnabled;
       }
-      if (data.pose && !state.demoMode) {
+      if (typeof data.demoMode === "boolean") {
+        state.demoMode = data.demoMode;
+      }
+      if (demoWorld && typeof data.demoScenario === "number") {
+        demoWorld.setScenario(data.demoScenario);
+      }
+      if (data.pose) {
         state.lastPoseSeq = Number(data.pose.seq || 0);
         if (state.lastPoseSeq > 0) {
           applyRemotePose(data.pose);
@@ -663,6 +687,22 @@ async function pollDisplayMode(initial = false) {
       }
       if (data.vision) applyVisionState(data.vision, true);
       return;
+    }
+
+    if (typeof data.demoMode === "boolean" && data.demoMode !== state.demoMode) {
+      state.demoMode = data.demoMode;
+      if (demoWorld && typeof data.demoScenario === "number") {
+        demoWorld.setScenario(data.demoScenario);
+      }
+      startStream(0);
+      showVrToast(state.demoMode ? "MODO DEMO 3D ACTIVO" : "MODO DEMO DESACTIVADO", 1800);
+    } else if (
+      state.demoMode &&
+      demoWorld &&
+      typeof data.demoScenario === "number" &&
+      data.demoScenario !== demoWorld.scenarioId
+    ) {
+      setDemoScenario(data.demoScenario, true);
     }
 
     if (data.target && data.target !== state.displayTarget) {
@@ -695,7 +735,6 @@ async function pollDisplayMode(initial = false) {
     if (data.pose && typeof data.pose.seq === "number" && data.pose.seq > state.lastPoseSeq) {
       state.lastPoseSeq = data.pose.seq;
       if (
-        !state.demoMode &&
         !state.dragging &&
         !state.commandInFlight &&
         performance.now() >= state.localPoseLockUntil
@@ -818,7 +857,50 @@ async function flushServoSync() {
   clearTimeout(state.pendingTimer);
   state.pendingTimer = null;
 
-  if (state.demoMode) return;
+  if (state.demoMode) {
+    if (!state.useProxy) return;
+    if (state.commandInFlight) {
+      state.pendingSync = true;
+      return;
+    }
+    const pan = Math.round(state.pan);
+    const tilt = Math.round(state.tilt);
+    const light = Math.round(state.light);
+    const params = [];
+    if (pan !== state.lastSentPan || tilt !== state.lastSentTilt || state.forcePoseSync) {
+      params.push(`pan=${pan}`, `tilt=${tilt}`);
+      state.lastSentPan = pan;
+      state.lastSentTilt = tilt;
+    }
+    state.forcePoseSync = false;
+    if (light !== state.lastSentLight || state.forceLightSync) {
+      params.push(`light=${light}`);
+      state.lastSentLight = light;
+    }
+    state.forceLightSync = false;
+    if (params.length === 0) return;
+
+    state.lastCommandTs = performance.now();
+    state.commandInFlight = true;
+    try {
+      const res = await fetch(`/demo/pose?${params.join("&")}`, { cache: "no-store" });
+      if (res.ok) {
+        const data = await res.json();
+        if (data.pose && typeof data.pose.seq === "number") {
+          state.lastPoseSeq = Math.max(state.lastPoseSeq, data.pose.seq);
+        }
+      }
+    } catch (_) {
+      // Ignorar fallo transitorio
+    } finally {
+      state.commandInFlight = false;
+      if (state.pendingSync) {
+        state.pendingSync = false;
+        scheduleServoSync();
+      }
+    }
+    return;
+  }
   if (state.commandInFlight) {
     // Coalesce: al terminar el envio actual se despacha la ultima posicion deseada
     state.pendingSync = true;
@@ -839,7 +921,7 @@ async function flushServoSync() {
     state.forcePoseSync = false;
   } else {
     state.forcePoseSync = false;
-    // Compatibilidad con firmware original ("tesina") que solo acepta pasos de 10 grados
+    // Compatibilidad con firmware original que solo acepta pasos de 10 grados
     const panDelta = pan - state.lastSentPan;
     const tiltDelta = tilt - state.lastSentTilt;
     const dirs = [];
@@ -925,6 +1007,10 @@ function stepGo(dir) {
   if (dir === "down") nextTilt = clamp(state.tilt - 10, 0, 180);
   if (dir === "left") nextPan = clamp(state.pan + 10, 0, 180);
   if (dir === "right") nextPan = clamp(state.pan - 10, 0, 180);
+  if (state.demoMode) {
+    setPose(nextPan, nextTilt, true);
+    return;
+  }
   state.pan = nextPan;
   state.tilt = nextTilt;
   state.lastSentPan = Math.round(nextPan);
@@ -1900,10 +1986,16 @@ el.demoBtn.addEventListener("click", () => {
     state.tilt = CONFIG.centerTilt;
     state.lastSentPan = CONFIG.centerPan;
     state.lastSentTilt = CONFIG.centerTilt;
+    state.localPoseLockUntil = performance.now() + 900;
+    state.forcePoseSync = true;
     if (demoWorld) {
       const sc = demoWorld.getScenario();
       showVrToast(`ESCENARIO ${sc.id}: ${sc.name.toUpperCase()}`, 1800);
     }
+    syncDemoToServer(true, demoWorld ? demoWorld.scenarioId : 1);
+    scheduleServoSync();
+  } else {
+    syncDemoToServer(false, demoWorld ? demoWorld.scenarioId : 1);
   }
   startStream();
 });

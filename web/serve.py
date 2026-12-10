@@ -10,6 +10,7 @@ import ctypes
 from ctypes import wintypes
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -21,6 +22,11 @@ import threading
 import time
 from urllib.parse import parse_qs, urlencode, urlparse
 import urllib.request
+
+# Silencia logs verbosos C++ de MediaPipe / LiteRT / TensorFlow en la consola
+os.environ.setdefault("GLOG_minloglevel", "2")
+os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "3")
+os.environ.setdefault("ABSL_MIN_LOG_LEVEL", "2")
 
 WEB_DIR = Path(__file__).resolve().parent
 if str(WEB_DIR) not in sys.path:
@@ -405,6 +411,8 @@ class DisplayController:
         self.epoch: int = 0
         self.calibrate_seq: int = 0
         self.gyro_enabled: bool = False
+        self.demo_mode: bool = False
+        self.demo_scenario: int = 1
         self._active_stream_resp = None
 
     def get_state(self) -> dict:
@@ -414,6 +422,8 @@ class DisplayController:
                 "epoch": self.epoch,
                 "calibrateSeq": self.calibrate_seq,
                 "gyroEnabled": self.gyro_enabled,
+                "demoMode": self.demo_mode,
+                "demoScenario": self.demo_scenario,
             }
 
     def set_target(self, target: str) -> dict:
@@ -432,6 +442,8 @@ class DisplayController:
                 "epoch": self.epoch,
                 "calibrateSeq": self.calibrate_seq,
                 "gyroEnabled": self.gyro_enabled,
+                "demoMode": self.demo_mode,
+                "demoScenario": self.demo_scenario,
             }
         self._close_resp_safely(resp_to_close)
         return state
@@ -445,6 +457,18 @@ class DisplayController:
         with self._lock:
             self.gyro_enabled = bool(enabled)
             return {"ok": True, "gyroEnabled": self.gyro_enabled}
+
+    def set_demo(self, enabled: bool | None = None, scenario: int | None = None) -> dict:
+        with self._lock:
+            if enabled is not None:
+                self.demo_mode = bool(enabled)
+            if scenario in (1, 2):
+                self.demo_scenario = int(scenario)
+            return {
+                "ok": True,
+                "demoMode": self.demo_mode,
+                "demoScenario": self.demo_scenario,
+            }
 
     def register_stream(self, resp):
         old_resp = None
@@ -595,6 +619,26 @@ class ProyectoRVHandler(SimpleHTTPRequestHandler):
                 data = {"ok": True, "gyroEnabled": DISPLAY_CONTROLLER.get_state()["gyroEnabled"]}
             self._send_json(200, json.dumps(data).encode("utf-8"))
             return
+        if parsed.path == "/demo/state":
+            qs = parse_qs(parsed.query, keep_blank_values=True)
+            enabled = None
+            if "enabled" in qs:
+                enabled = qs["enabled"][0].strip().lower() in ("1", "true", "on", "yes")
+            scenario = None
+            if "scenario" in qs:
+                try:
+                    scenario = int(qs["scenario"][0])
+                except ValueError:
+                    scenario = None
+            data = DISPLAY_CONTROLLER.set_demo(enabled=enabled, scenario=scenario)
+            self._send_json(200, json.dumps(data).encode("utf-8"))
+            return
+        if parsed.path == "/demo/pose":
+            qs = parse_qs(parsed.query, keep_blank_values=True)
+            POSE_TRACKER.update_from_query(qs)
+            data = {"ok": True, "pose": POSE_TRACKER.get_pose()}
+            self._send_json(200, json.dumps(data).encode("utf-8"))
+            return
         if parsed.path.startswith("/vision/"):
             self._handle_vision(parsed)
             return
@@ -696,12 +740,15 @@ class ProyectoRVHandler(SimpleHTTPRequestHandler):
             self._send_json(404, b'{"error":"Capture not found"}')
             return
         body = filepath.read_bytes()
-        self.send_response(200)
-        self.send_header("Content-Type", "image/jpeg")
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", "image/jpeg")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+            pass
 
     def _serve_webcam_stream(self):
         if not vision_detector.HAS_VISION_DEPS:
@@ -868,25 +915,45 @@ class ProyectoRVHandler(SimpleHTTPRequestHandler):
                 DisplayController._close_resp_safely(resp)
 
     def _send_json(self, code, payload: bytes):
-        self.send_response(code)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("Content-Length", str(len(payload)))
-        self.end_headers()
-        self.wfile.write(payload)
+        try:
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+            pass
 
     def log_message(self, format, *args):
-        msg = str(args[0]) if args else ""
-        if "/esp-api" in msg or "/serial/logs" in msg or "/display/mode" in msg or "/vr/calibrate" in msg:
+        # Mantiene la consola limpia (solo banner con IPs y alertas IA)
+        return
+
+
+class QuietThreadingHTTPServer(ThreadingHTTPServer):
+    """Ignora desconexiones abruptas normales del navegador (WinError 10053/10054/EOF)."""
+
+    def handle_error(self, request, client_address):
+        exc = sys.exc_info()[1]
+        if isinstance(
+            exc,
+            (
+                BrokenPipeError,
+                ConnectionResetError,
+                ConnectionAbortedError,
+                TimeoutError,
+                ssl.SSLError,
+            ),
+        ):
             return
-        super().log_message(format, *args)
+        super().handle_error(request, client_address)
 
 
 if __name__ == "__main__":
     host = "0.0.0.0"
     esp_ip = get_esp_network_ip()
 
-    http_server = ThreadingHTTPServer((host, PORT), ProyectoRVHandler)
+    http_server = QuietThreadingHTTPServer((host, PORT), ProyectoRVHandler)
     http_server.daemon_threads = True
 
     https_server = None
@@ -895,20 +962,22 @@ if __name__ == "__main__":
         cert_path, key_path = cert_pair
         ssl_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         ssl_ctx.load_cert_chain(certfile=str(cert_path), keyfile=str(key_path))
-        https_server = ThreadingHTTPServer((host, HTTPS_PORT), ProyectoRVHandler)
+        https_server = QuietThreadingHTTPServer((host, HTTPS_PORT), ProyectoRVHandler)
         https_server.daemon_threads = True
         https_server.socket = ssl_ctx.wrap_socket(https_server.socket, server_side=True)
         threading.Thread(target=https_server.serve_forever, daemon=True).start()
 
-    mobile_ip = esp_ip or DEFAULT_MOBILE_HOST
+    print("============================================================")
     print(f"Proyecto-RV PC (Maestro):   http://localhost:{PORT}")
-    print(f"Acceso celular HTTP:        http://{mobile_ip}:{PORT}")
+    print(f"Acceso celular HTTP:        http://{DEFAULT_MOBILE_HOST}:{PORT}")
     if https_server is not None:
-        print(f"Acceso celular HTTPS (VR):  https://{mobile_ip}:{HTTPS_PORT}")
-    if esp_ip is None:
-        print('Aviso: PC aun no conectada al Wi-Fi "Proyecto-RV" (192.168.4.x).')
-        print('       Al conectarte a "Proyecto-RV", usa la URL 192.168.4.2 de arriba (sin reiniciar).')
-    print("Presiona Ctrl+C para detener.")
+        print(f"Acceso celular HTTPS (VR):  https://{DEFAULT_MOBILE_HOST}:{HTTPS_PORT}")
+    if esp_ip and esp_ip != DEFAULT_MOBILE_HOST:
+        print(f"IP actual asignada por Wi-Fi Proyecto-RV: https://{esp_ip}:{HTTPS_PORT}")
+    elif esp_ip is None:
+        print('Aviso: conectate al Wi-Fi "Proyecto-RV" para usar la URL 192.168.4.2.')
+    print("============================================================")
+    print("Consola en modo limpio (solo alertas IA). Ctrl+C para detener.")
     try:
         http_server.serve_forever()
     except KeyboardInterrupt:
